@@ -78,7 +78,8 @@ async def verify_otp(otp_in: OTPVerify) -> Any:
         await db.db.members.insert_one({
             "user_id": user_id_str,
             "workspace_id": str(ws_insert.inserted_id),
-            "role": Role.OWNER
+            "role": Role.OWNER,
+            "joined_at": datetime.utcnow()
         })
     
     if "_id" in user_doc:

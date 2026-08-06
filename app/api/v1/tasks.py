@@ -31,6 +31,47 @@ async def create_task(
     created = await db.db.tasks.find_one({"_id": res.inserted_id})
     if created:
         created["_id"] = str(created["_id"])
+
+        sender_name = getattr(current_user, "name", None) or getattr(current_user, "full_name", None) or (current_user.email.split("@")[0] if current_user.email else "User")
+        task_title = created.get("title", "Untitled Task")
+        from app.core.notifications_helper import create_and_broadcast_notification, parse_and_notify_mentions
+
+        # Broadcast creation
+        await create_and_broadcast_notification(
+            workspace_id=task_in.workspace_id,
+            title=f"New Task Created: '{task_title}'",
+            message=f"{sender_name} created task '{task_title}'.",
+            type="task_update",
+            sender_name=sender_name,
+            user_id=current_user.id,
+            link=f"/tasks?taskId={created['_id']}"
+        )
+
+        # Assigned user targeted notification
+        assigned_user_id = created.get("assigned_to") or created.get("assignee_id")
+        if assigned_user_id and str(assigned_user_id) != str(current_user.id):
+            await create_and_broadcast_notification(
+                workspace_id=task_in.workspace_id,
+                title=f"Task Assigned to You",
+                message=f"{sender_name} assigned task '{task_title}' to you.",
+                type="task_assigned",
+                sender_name=sender_name,
+                user_id=current_user.id,
+                target_user_id=str(assigned_user_id),
+                link=f"/tasks?taskId={created['_id']}"
+            )
+
+        # Scan text for @mentions
+        task_text = f"{task_title} {created.get('description', '')}"
+        await parse_and_notify_mentions(
+            workspace_id=task_in.workspace_id,
+            text=task_text,
+            sender_name=sender_name,
+            sender_user_id=current_user.id,
+            context_title=task_title,
+            link=f"/tasks?taskId={created['_id']}"
+        )
+
     return Task(**created)
 
 @router.get("/workspace/{workspace_id}", response_model=List[Task])
@@ -80,6 +121,50 @@ async def update_task(
     updated = await db.db.tasks.find_one({"_id": ObjectId(id)})
     if updated:
         updated["_id"] = str(updated["_id"])
+
+        sender_name = getattr(current_user, "name", None) or getattr(current_user, "full_name", None) or (current_user.email.split("@")[0] if current_user.email else "User")
+        task_title = updated.get("title", "Untitled Task")
+        from app.core.notifications_helper import create_and_broadcast_notification, parse_and_notify_mentions
+
+        # Broadcast update (status change or detail update)
+        new_status = update_data.get("status")
+        msg = f"{sender_name} updated status of '{task_title}' to '{new_status}'." if new_status else f"{sender_name} updated task '{task_title}'."
+        await create_and_broadcast_notification(
+            workspace_id=task["workspace_id"],
+            title=f"Task Updated: '{task_title}'",
+            message=msg,
+            type="task_update",
+            sender_name=sender_name,
+            user_id=current_user.id,
+            link=f"/tasks?taskId={id}"
+        )
+
+        # Check if assignee changed
+        old_assignee = task.get("assigned_to") or task.get("assignee_id")
+        new_assignee = update_data.get("assigned_to") or update_data.get("assignee_id")
+        if new_assignee and str(new_assignee) != str(old_assignee) and str(new_assignee) != str(current_user.id):
+            await create_and_broadcast_notification(
+                workspace_id=task["workspace_id"],
+                title="Task Assigned to You",
+                message=f"{sender_name} assigned task '{task_title}' to you.",
+                type="task_assigned",
+                sender_name=sender_name,
+                user_id=current_user.id,
+                target_user_id=str(new_assignee),
+                link=f"/tasks?taskId={id}"
+            )
+
+        # Scan text for @mentions
+        task_text = f"{task_title} {update_data.get('description', '')}"
+        await parse_and_notify_mentions(
+            workspace_id=task["workspace_id"],
+            text=task_text,
+            sender_name=sender_name,
+            sender_user_id=current_user.id,
+            context_title=task_title,
+            link=f"/tasks?taskId={id}"
+        )
+
     return Task(**updated)
 
 @router.delete("/{id}")

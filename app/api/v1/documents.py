@@ -102,6 +102,35 @@ async def update_document(
     update_data = doc_in.dict(exclude_unset=True)
     update_data["updated_at"] = datetime.datetime.utcnow()
 
+    # Detect newly added comments and send notifications + handle @mentions
+    old_comments = doc.get("comments", []) or []
+    new_comments = update_data.get("comments", []) or []
+    if len(new_comments) > len(old_comments):
+        added_comment = new_comments[-1]
+        sender_name = getattr(current_user, "name", None) or getattr(current_user, "full_name", None) or (current_user.email.split("@")[0] if current_user.email else "User")
+        doc_title = doc.get("title", "Untitled Document")
+        comment_text = added_comment.get("text", "")
+        snippet = comment_text[:60] + "..." if len(comment_text) > 60 else comment_text
+
+        from app.core.notifications_helper import create_and_broadcast_notification, parse_and_notify_mentions
+        await create_and_broadcast_notification(
+            workspace_id=doc["workspace_id"],
+            title=f"New Comment on '{doc_title}'",
+            message=f"{sender_name} commented: \"{snippet}\"",
+            type="comment",
+            sender_name=sender_name,
+            user_id=current_user.id,
+            link=f"/documents?docId={id}"
+        )
+        await parse_and_notify_mentions(
+            workspace_id=doc["workspace_id"],
+            text=comment_text,
+            sender_name=sender_name,
+            sender_user_id=current_user.id,
+            context_title=doc_title,
+            link=f"/documents?docId={id}"
+        )
+
     await db.db.documents.update_one({"_id": ObjectId(id)}, {"$set": update_data})
     updated = await db.db.documents.find_one({"_id": ObjectId(id)})
     if updated:
@@ -132,6 +161,66 @@ async def delete_document(
     # Delete all attachments (assets) uploaded for this document
     await db.db.attachments.delete_many({"field_id": id})
     return {"status": "success", "message": "Document deleted successfully"}
+
+@router.post("/{id}/notify")
+async def notify_document_update(
+    id: str,
+    current_user: UserInDB = Depends(get_current_active_user)
+) -> Any:
+    try:
+        doc = await db.db.documents.find_one({"_id": ObjectId(id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid Document ID")
+
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    workspace_id = doc["workspace_id"]
+    member = await db.db.members.find_one({
+        "workspace_id": workspace_id,
+        "user_id": current_user.id
+    })
+    if not member:
+        raise HTTPException(status_code=403, detail="Not authorized")
+
+    sender_name = getattr(current_user, "name", None) or getattr(current_user, "full_name", None) or (current_user.email.split("@")[0] if current_user.email else "User")
+    doc_title = doc.get("title", "Untitled Document")
+
+    # Insert notification document into DB
+    notif_doc = {
+        "workspace_id": workspace_id,
+        "title": f"Document Updated: {doc_title}",
+        "message": f"{sender_name} updated and broadcast changes to '{doc_title}'.",
+        "type": "document_update",
+        "link": f"/documents?docId={id}",
+        "sender_name": sender_name,
+        "user_id": current_user.id,
+        "read": False,
+        "created_at": datetime.datetime.utcnow()
+    }
+    res = await db.db.notifications.insert_one(notif_doc)
+    created_notif = await db.db.notifications.find_one({"_id": res.inserted_id})
+    created_notif["_id"] = str(created_notif["_id"])
+    created_notif["created_at"] = created_notif["created_at"].isoformat()
+
+    # Import ws_manager dynamically to prevent circular imports
+    from app.core.websockets import ws_manager
+    await ws_manager.broadcast_to_workspace(workspace_id, {
+        "event": "notification",
+        "data": created_notif
+    })
+
+    # Fetch count of workspace members
+    members_cursor = db.db.members.find({"workspace_id": workspace_id})
+    members = await members_cursor.to_list(length=100)
+    count = len(members)
+
+    return {
+        "status": "success",
+        "message": f"Update notification broadcast to {count} workspace members",
+        "members_notified": count,
+        "notification": created_notif
+    }
 
 @router.get("/{id}/download")
 async def download_document(

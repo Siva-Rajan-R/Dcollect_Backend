@@ -67,7 +67,8 @@ async def read_workspaces(
         await db.db.members.insert_one({
             "user_id": current_user.id,
             "workspace_id": str(ws_insert.inserted_id),
-            "role": Role.OWNER
+            "role": Role.OWNER,
+            "joined_at": datetime.datetime.utcnow()
         })
         # Reload memberships
         memberships_cursor = db.db.members.find({"user_id": current_user.id})
@@ -238,12 +239,18 @@ async def get_workspace_members(
                 user_doc = await db.db.users.find_one({"_id": str(u_id)})
                 
         if user_doc:
+            joined_at = m.get("joined_at")
+            if isinstance(joined_at, datetime.datetime):
+                joined_at = joined_at.isoformat()
+            elif not joined_at:
+                joined_at = datetime.datetime.utcnow().isoformat()
+
             result.append({
                 "user_id": str(u_id),
                 "name": user_doc.get("full_name") or user_doc.get("email").split("@")[0],
                 "email": user_doc["email"],
-                "role": m["role"],
-                "joined_at": m["joined_at"],
+                "role": m.get("role", "Viewer"),
+                "joined_at": str(joined_at),
                 "service_permissions": m.get("service_permissions") or {},
             })
     return result
@@ -288,6 +295,24 @@ async def add_workspace_member(
         "joined_at": datetime.datetime.utcnow(),
     }
     await db.db.members.insert_one(new_mem_doc)
+
+    # Get workspace name and sender name
+    ws_doc = await db.db.workspaces.find_one({"_id": ObjectId(id)})
+    ws_name = ws_doc.get("name", "Workspace") if ws_doc else "Workspace"
+    sender_name = getattr(current_user, "name", None) or getattr(current_user, "full_name", None) or (current_user.email.split("@")[0] if current_user.email else "User")
+
+    from app.core.notifications_helper import create_and_broadcast_notification
+    await create_and_broadcast_notification(
+        workspace_id=id,
+        title=f"Welcome to {ws_name}",
+        message=f"{sender_name} added you to workspace '{ws_name}' as {role}.",
+        type="member_invite",
+        sender_name=sender_name,
+        user_id=current_user.id,
+        target_user_id=invited_user_id,
+        link="/members"
+    )
+
     return {"status": "success", "message": "Member added successfully"}
 
 @router.delete("/{id}/members/{user_id}")
@@ -345,7 +370,71 @@ async def update_member_permissions(
         {"workspace_id": id, "user_id": user_id},
         {"$set": {"service_permissions": cleaned}}
     )
+
+    # Get workspace name and sender name
+    ws_doc = await db.db.workspaces.find_one({"_id": ObjectId(id)})
+    ws_name = ws_doc.get("name", "Workspace") if ws_doc else "Workspace"
+    sender_name = getattr(current_user, "name", None) or getattr(current_user, "full_name", None) or (current_user.email.split("@")[0] if current_user.email else "User")
+
+    from app.core.notifications_helper import create_and_broadcast_notification
+    await create_and_broadcast_notification(
+        workspace_id=id,
+        title="Permissions Updated",
+        message=f"Your service permissions in '{ws_name}' were updated by {sender_name}.",
+        type="permission_change",
+        sender_name=sender_name,
+        user_id=current_user.id,
+        target_user_id=user_id,
+        link="/members"
+    )
+
     return {"status": "success", "message": "Permissions updated", "service_permissions": cleaned}
+
+
+@router.patch("/{id}/members/{user_id}/role")
+async def update_member_role(
+    id: str,
+    user_id: str,
+    payload: dict,
+    current_user: UserInDB = Depends(get_current_active_user),
+) -> Any:
+    """
+    Update member role (Owner, Admin, Editor, Viewer).
+    """
+    member_check = await db.db.members.find_one({"workspace_id": id, "user_id": current_user.id})
+    if not member_check or member_check["role"] != "Owner":
+        raise HTTPException(status_code=403, detail="Only Owners can change member roles")
+
+    if user_id == current_user.id:
+        raise HTTPException(status_code=400, detail="You cannot change your own role")
+
+    new_role = payload.get("role")
+    if not new_role:
+        raise HTTPException(status_code=400, detail="Role is required")
+
+    await db.db.members.update_one(
+        {"workspace_id": id, "user_id": user_id},
+        {"$set": {"role": new_role}}
+    )
+
+    # Send targeted notification to user
+    ws_doc = await db.db.workspaces.find_one({"_id": ObjectId(id)})
+    ws_name = ws_doc.get("name", "Workspace") if ws_doc else "Workspace"
+    sender_name = getattr(current_user, "name", None) or getattr(current_user, "full_name", None) or (current_user.email.split("@")[0] if current_user.email else "User")
+
+    from app.core.notifications_helper import create_and_broadcast_notification
+    await create_and_broadcast_notification(
+        workspace_id=id,
+        title="Role Updated",
+        message=f"Your workspace role in '{ws_name}' was updated to '{new_role}' by {sender_name}.",
+        type="role_change",
+        sender_name=sender_name,
+        user_id=current_user.id,
+        target_user_id=user_id,
+        link="/members"
+    )
+
+    return {"status": "success", "message": f"Role updated to {new_role}", "role": new_role}
 
 
 @router.delete("/{id}")
@@ -379,6 +468,113 @@ async def delete_workspace(
     await db.db.assets.delete_many({"workspace_id": id})
     
     return {"status": "success", "message": "Workspace deleted successfully"}
+
+
+# ── WORKSPACE CUSTOM TASK OPTIONS (Types & Priorities with Colors) ────────────
+DEFAULT_TASK_TYPES = [
+    {"name": "task", "color": "#3b82f6"},
+    {"name": "bug", "color": "#ef4444"},
+    {"name": "feature", "color": "#a855f7"},
+    {"name": "milestone", "color": "#10b981"},
+    {"name": "documentation", "color": "#6366f1"},
+    {"name": "personal", "color": "#ec4899"}
+]
+
+DEFAULT_TASK_PRIORITIES = [
+    {"name": "low", "color": "#94a3b8"},
+    {"name": "medium", "color": "#3b82f6"},
+    {"name": "high", "color": "#f59e0b"},
+    {"name": "critical", "color": "#f97316"},
+    {"name": "urgent", "color": "#ef4444"}
+]
+
+@router.get("/{id}/task-options")
+async def get_workspace_task_options(
+    id: str,
+    current_user: UserInDB = Depends(get_current_active_user),
+) -> Any:
+    member_check = await db.db.members.find_one({"workspace_id": id, "user_id": current_user.id})
+    if not member_check:
+        raise HTTPException(status_code=403, detail="Not enough permissions")
+
+    ws_doc = await db.db.workspaces.find_one({"_id": ObjectId(id)})
+    if not ws_doc:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+
+    options = ws_doc.get("task_options", {})
+    task_types = options.get("task_types") or DEFAULT_TASK_TYPES
+    task_priorities = options.get("task_priorities") or DEFAULT_TASK_PRIORITIES
+
+    return {
+        "task_types": task_types,
+        "task_priorities": task_priorities
+    }
+
+@router.post("/{id}/task-options/types")
+async def add_workspace_task_type(
+    id: str,
+    payload: dict,
+    current_user: UserInDB = Depends(get_current_active_user),
+) -> Any:
+    member_check = await db.db.members.find_one({"workspace_id": id, "user_id": current_user.id})
+    if not member_check:
+        raise HTTPException(status_code=403, detail="Not enough permissions")
+
+    name = payload.get("name", "").strip().lower()
+    color = payload.get("color", "#3b82f6").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Type name is required")
+
+    ws_doc = await db.db.workspaces.find_one({"_id": ObjectId(id)})
+    if not ws_doc:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+
+    options = ws_doc.get("task_options", {})
+    task_types = list(options.get("task_types") or DEFAULT_TASK_TYPES)
+    
+    # Add if not duplicate
+    if not any(t["name"].lower() == name for t in task_types):
+        task_types.append({"name": name, "color": color})
+
+    await db.db.workspaces.update_one(
+        {"_id": ObjectId(id)},
+        {"$set": {"task_options.task_types": task_types}}
+    )
+
+    return {"status": "success", "task_types": task_types}
+
+@router.post("/{id}/task-options/priorities")
+async def add_workspace_task_priority(
+    id: str,
+    payload: dict,
+    current_user: UserInDB = Depends(get_current_active_user),
+) -> Any:
+    member_check = await db.db.members.find_one({"workspace_id": id, "user_id": current_user.id})
+    if not member_check:
+        raise HTTPException(status_code=403, detail="Not enough permissions")
+
+    name = payload.get("name", "").strip().lower()
+    color = payload.get("color", "#f59e0b").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Priority name is required")
+
+    ws_doc = await db.db.workspaces.find_one({"_id": ObjectId(id)})
+    if not ws_doc:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+
+    options = ws_doc.get("task_options", {})
+    task_priorities = list(options.get("task_priorities") or DEFAULT_TASK_PRIORITIES)
+
+    # Add if not duplicate
+    if not any(p["name"].lower() == name for p in task_priorities):
+        task_priorities.append({"name": name, "color": color})
+
+    await db.db.workspaces.update_one(
+        {"_id": ObjectId(id)},
+        {"$set": {"task_options.task_priorities": task_priorities}}
+    )
+
+    return {"status": "success", "task_priorities": task_priorities}
 
 
 
