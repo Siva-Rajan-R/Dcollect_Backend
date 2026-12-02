@@ -16,3 +16,5 @@ pytest
 pytest-asyncio
 aiosmtplib
 jinja2
+playwright
+qrcode[pil]

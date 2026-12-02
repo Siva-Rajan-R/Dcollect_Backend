@@ -309,10 +309,10 @@ async def redirect_card(short_id: str, request: Request):
     # We can redirect to relative path if backend/frontend are served on same domain, 
     # or redirect based on the referer/origin headers or default to localhost:5173 for local dev!
     host = request.headers.get("host", "localhost:5173")
-    if "8000" in host:
-        # Request is going to backend, redirect to frontend port 5173!
+    if "8000" in host and ("localhost" in host or "127.0.0.1" in host):
+        # Request is going to local backend, redirect to local frontend port 5173
         redirect_target = f"http://{host.replace('8000', '5173')}/public/card/{str(card['_id'])}"
     else:
-        redirect_target = f"/public/card/{str(card['_id'])}"
+        redirect_target = f"{settings.FRONTEND_URL.rstrip('/')}/public/card/{str(card['_id'])}"
 
     return RedirectResponse(url=redirect_target)

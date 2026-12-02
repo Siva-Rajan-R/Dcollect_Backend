@@ -21,6 +21,17 @@ router = APIRouter()
 
 BUCKET_NAME = "dcollect-attachments"
 
+def _delete_minio_object(minio_path: Optional[str]) -> None:
+    """Remove an object from MinIO if a path is present."""
+    if not minio_path:
+        return
+    try:
+        minio_client = get_minio_client()
+        if minio_client:
+            minio_client.remove_object(BUCKET_NAME, minio_path)
+    except Exception as e:
+        print(f"Failed to delete MinIO object '{minio_path}': {e}")
+
 # Helper function to manually verify JWT token from query string or headers
 async def get_user_from_token_or_header(
     authorization: Optional[str] = Header(None),
@@ -209,7 +220,10 @@ async def delete_folder(
 
     parent_id = folder.get("parent_folder_id")
     await db.db.folders.delete_one({"_id": ObjectId(id)})
-    # Delete all attachments (assets) belonging to this folder
+    # Delete all attachments (assets) belonging to this folder from MinIO and MongoDB
+    folder_attachments = await db.db.attachments.find({"folder_id": id}, {"minio_path": 1}).to_list(length=5000)
+    for att in folder_attachments:
+        _delete_minio_object(att.get("minio_path"))
     await db.db.attachments.delete_many({"folder_id": id})
     # Move child folders to deleted folder's parent
     await db.db.folders.update_many(
@@ -446,6 +460,7 @@ async def delete_attachment(
         if ws_doc:
             await require_service_permission(str(ws_doc["_id"]), current_user.id, "assets", "write")
 
+    _delete_minio_object(att.get("minio_path"))
     await db.db.attachments.delete_one({"_id": ObjectId(id)})
     return {"status": "success", "message": "File deleted successfully"}
 
@@ -489,7 +504,10 @@ async def download_file(
         bucket_name=BUCKET_NAME,
         object_name=attachment_doc["minio_path"]
     )
-    if "minio:" in url:
+    if settings.MINIO_PUBLIC_URL:
+        public_base = settings.MINIO_PUBLIC_URL.rstrip("/")
+        url = url.replace(f"http://{settings.MINIO_ENDPOINT}", public_base).replace(f"https://{settings.MINIO_ENDPOINT}", public_base)
+    elif "minio:" in url:
         url = url.replace("minio:9000", "localhost:9000")
     elif "127.0.0.1:" in url:
         url = url.replace("127.0.0.1:9000", "localhost:9000")
@@ -681,7 +699,10 @@ async def download_file_public(
             bucket_name=BUCKET_NAME,
             object_name=attachment_doc["minio_path"]
         )
-        if "minio:" in url:
+        if settings.MINIO_PUBLIC_URL:
+            public_base = settings.MINIO_PUBLIC_URL.rstrip("/")
+            url = url.replace(f"http://{settings.MINIO_ENDPOINT}", public_base).replace(f"https://{settings.MINIO_ENDPOINT}", public_base)
+        elif "minio:" in url:
             url = url.replace("minio:9000", "localhost:9000")
         elif "127.0.0.1:" in url:
             url = url.replace("127.0.0.1:9000", "localhost:9000")
