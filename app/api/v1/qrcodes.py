@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import RedirectResponse
 
 from app.db.mongodb import db
-from app.api.deps import get_current_active_user
+from app.api.deps import get_current_active_user, require_service_permission
 from app.schemas.user import UserInDB
 from app.schemas.qrcode import QRCode, QRCodeCreate, QRCodeUpdate
 
@@ -90,12 +90,7 @@ async def create_qrcode(
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
     # Check permissions in workspace
-    member = await db.db.members.find_one({
-        "workspace_id": qrcode_in.workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not enough permissions")
+    await require_service_permission(qrcode_in.workspace_id, current_user.id, "qrcodes", "write")
     
     # Generate unique short ID
     attempts = 0
@@ -129,12 +124,7 @@ async def list_workspace_qrcodes(
     limit: int = 100,
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
-    member = await db.db.members.find_one({
-        "workspace_id": workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not enough permissions")
+    await require_service_permission(workspace_id, current_user.id, "qrcodes", "read")
         
     total = await db.db.qrcodes.count_documents({"workspace_id": workspace_id})
     skip = (page - 1) * limit
@@ -173,12 +163,7 @@ async def get_qrcode(
         raise HTTPException(status_code=404, detail="QR Code not found")
         
     # Check permissions
-    member = await db.db.members.find_one({
-        "workspace_id": qr_code["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not enough permissions")
+    await require_service_permission(qr_code["workspace_id"], current_user.id, "qrcodes", "read")
         
     qr_code["_id"] = str(qr_code["_id"])
     return QRCode(**qr_code)
@@ -205,12 +190,7 @@ async def update_qrcode(
         raise HTTPException(status_code=404, detail="QR Code not found")
         
     # Check write access (Editor or Owner)
-    member = await db.db.members.find_one({
-        "workspace_id": qr_code["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member or member.get("role") in ("Viewer", "Guest"):
-        raise HTTPException(status_code=403, detail="Not enough write permissions")
+    await require_service_permission(qr_code["workspace_id"], current_user.id, "qrcodes", "write")
         
     update_data = {k: v for k, v in qrcode_in.model_dump(exclude_unset=True).items() if v is not None}
     
@@ -247,12 +227,7 @@ async def delete_qrcode(
         raise HTTPException(status_code=404, detail="QR Code not found")
         
     # Check permissions
-    member = await db.db.members.find_one({
-        "workspace_id": qr_code["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member or member.get("role") in ("Viewer", "Guest"):
-        raise HTTPException(status_code=403, detail="Not enough write permissions")
+    await require_service_permission(qr_code["workspace_id"], current_user.id, "qrcodes", "write")
         
     # Delete scans
     await db.db.qr_scans.delete_many({"qr_code_id": str(qr_code["_id"])})
@@ -277,7 +252,9 @@ async def get_qrcode_analytics(
             pass
     if not qr_code:
         raise HTTPException(status_code=404, detail="QR Code not found")
-        
+
+    await require_service_permission(qr_code["workspace_id"], current_user.id, "qrcodes", "read")
+
     qr_id = str(qr_code["_id"])
     
     # Fetch scans
@@ -329,12 +306,7 @@ async def get_workspace_qr_stats(
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
     # Check permissions
-    member = await db.db.members.find_one({
-        "workspace_id": workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not enough permissions")
+    await require_service_permission(workspace_id, current_user.id, "qrcodes", "read")
         
     # Fetch all QR codes in workspace
     qr_cursor = db.db.qrcodes.find({"workspace_id": workspace_id})

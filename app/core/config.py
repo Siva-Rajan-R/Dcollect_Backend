@@ -46,6 +46,13 @@ class Settings(BaseSettings):
     # Frontend URL (used in invitation links)
     FRONTEND_URL: str = "http://localhost:5173"
 
+    # DAuth Settings (Debuggers Technologies DAuth)
+    DAUTH_API_URL: str = "https://api.dauth.debuggerstechnologies.com"
+    DAUTH_PORTAL_URL: str = "https://dauth.debuggerstechnologies.com"
+    DAUTH_CLIENT_ID: str = "DAuth-FwDdJUzRGL0fGnjUKLWzLeAIlSpicaJEjRwrxZ24BOM"
+    DAUTH_CLIENT_SECRET: str = "DAuth-Secret-yuMXVx8kW36DaPkKPF29S6hdeOnbEDeJuPkD_rdFkLPOhggHdsmXxmqf9O3xNklvjUCHdDOW6wkN8tUaKbnKLg"
+    DAUTH_REDIRECT_URI: str = "http://localhost:5173/auth/callback"
+
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=True)
 
 settings = Settings()

@@ -22,6 +22,9 @@ class Folder(FolderBase):
     workspace_id: str
     created_by: str
     created_at: datetime
+    total_size: Optional[int] = 0
+    file_count: Optional[int] = 0
 
     class Config:
         allow_population_by_field_name = True
+        populate_by_name = True

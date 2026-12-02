@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 
 from app.db.mongodb import db
-from app.api.deps import get_current_active_user
+from app.api.deps import get_current_active_user, require_service_permission
 from app.schemas.user import UserInDB
 from app.schemas.card import BusinessCard, BusinessCardCreate, BusinessCardUpdate
 from app.api.v1.qrcodes import get_ip_location
@@ -25,12 +25,7 @@ async def create_business_card(
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
     # Verify member status in workspace
-    member = await db.db.members.find_one({
-        "workspace_id": card_in.workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not a member of this workspace")
+    await require_service_permission(card_in.workspace_id, current_user.id, "cards", "write")
 
     # Generate unique short id
     short_id = generate_short_id()
@@ -52,12 +47,7 @@ async def get_workspace_card_stats(
     workspace_id: str,
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
-    member = await db.db.members.find_one({
-        "workspace_id": workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not a member of this workspace")
+    await require_service_permission(workspace_id, current_user.id, "cards", "read")
 
     cards = await db.db.business_cards.find({"workspace_id": workspace_id}).to_list(length=100)
     card_ids = [str(c["_id"]) for c in cards]
@@ -99,12 +89,7 @@ async def list_workspace_cards(
     limit: int = 100,
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
-    member = await db.db.members.find_one({
-        "workspace_id": workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not a member of this workspace")
+    await require_service_permission(workspace_id, current_user.id, "cards", "read")
 
     cursor = db.db.business_cards.find({"workspace_id": workspace_id})
     total = await db.db.business_cards.count_documents({"workspace_id": workspace_id})
@@ -130,7 +115,9 @@ async def get_card_details(
     card = await db.db.business_cards.find_one({"_id": ObjectId(id)})
     if not card:
         raise HTTPException(status_code=404, detail="Business card not found")
-        
+
+    await require_service_permission(card["workspace_id"], current_user.id, "cards", "read")
+
     card["_id"] = str(card["_id"])
     return BusinessCard(**card)
 
@@ -177,12 +164,7 @@ async def update_business_card(
         raise HTTPException(status_code=404, detail="Business card not found")
 
     # Verify workspace membership
-    member = await db.db.members.find_one({
-        "workspace_id": card["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to edit cards in this workspace")
+    await require_service_permission(card["workspace_id"], current_user.id, "cards", "write")
 
     update_data = {k: v for k, v in card_in.dict(exclude_unset=True).items()}
     if "social_links" in update_data and update_data["social_links"]:
@@ -206,12 +188,7 @@ async def delete_business_card(
     if not card:
         raise HTTPException(status_code=404, detail="Business card not found")
 
-    member = await db.db.members.find_one({
-        "workspace_id": card["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to delete cards in this workspace")
+    await require_service_permission(card["workspace_id"], current_user.id, "cards", "write")
 
     await db.db.business_cards.delete_one({"_id": ObjectId(id)})
     await db.db.card_scans.delete_many({"card_id": id})
@@ -227,12 +204,7 @@ async def get_card_analytics(
     if not card:
         raise HTTPException(status_code=404, detail="Business card not found")
 
-    member = await db.db.members.find_one({
-        "workspace_id": card["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to view analytics")
+    await require_service_permission(card["workspace_id"], current_user.id, "cards", "read")
 
     cursor = db.db.card_scans.find({"card_id": id}).sort("created_at", -1)
     scans = await cursor.to_list(length=100)

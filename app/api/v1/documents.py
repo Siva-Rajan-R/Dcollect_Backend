@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Response, Header
 from typing import Any, List,Optional
-from app.api.deps import get_current_active_user
+from app.api.deps import get_current_active_user, require_service_permission
 from app.schemas.user import UserInDB
 from app.schemas.document import DocumentCreate, DocumentUpdate, Document
 from app.db.mongodb import db
@@ -16,12 +16,7 @@ async def create_document(
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
     # Verify member status in workspace
-    member = await db.db.members.find_one({
-        "workspace_id": doc_in.workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not a member of this workspace")
+    await require_service_permission(doc_in.workspace_id, current_user.id, "documents", "write")
 
     new_doc = doc_in.dict()
     new_doc["created_by"] = current_user.id
@@ -39,12 +34,7 @@ async def list_workspace_documents(
     workspace_id: str,
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
-    member = await db.db.members.find_one({
-        "workspace_id": workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not a member of this workspace")
+    await require_service_permission(workspace_id, current_user.id, "documents", "read")
 
     cursor = db.db.documents.find({"workspace_id": workspace_id}).sort("updated_at", -1)
     items = await cursor.to_list(length=100)
@@ -67,12 +57,7 @@ async def get_document_details(
         raise HTTPException(status_code=404, detail="Document not found")
 
     # Verify membership
-    member = await db.db.members.find_one({
-        "workspace_id": doc["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to view this document")
+    await require_service_permission(doc["workspace_id"], current_user.id, "documents", "read")
 
     if "_id" in doc:
         doc["_id"] = str(doc["_id"])
@@ -92,12 +77,7 @@ async def update_document(
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    member = await db.db.members.find_one({
-        "workspace_id": doc["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to edit this document")
+    await require_service_permission(doc["workspace_id"], current_user.id, "documents", "write")
 
     update_data = doc_in.dict(exclude_unset=True)
     update_data["updated_at"] = datetime.datetime.utcnow()
@@ -150,12 +130,7 @@ async def delete_document(
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    member = await db.db.members.find_one({
-        "workspace_id": doc["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to delete this document")
+    await require_service_permission(doc["workspace_id"], current_user.id, "documents", "write")
 
     await db.db.documents.delete_one({"_id": ObjectId(id)})
     # Delete all attachments (assets) uploaded for this document
@@ -176,12 +151,7 @@ async def notify_document_update(
         raise HTTPException(status_code=404, detail="Document not found")
 
     workspace_id = doc["workspace_id"]
-    member = await db.db.members.find_one({
-        "workspace_id": workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized")
+    await require_service_permission(workspace_id, current_user.id, "documents", "write")
 
     sender_name = getattr(current_user, "name", None) or getattr(current_user, "full_name", None) or (current_user.email.split("@")[0] if current_user.email else "User")
     doc_title = doc.get("title", "Untitled Document")
@@ -263,12 +233,7 @@ async def download_document(
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    member = await db.db.members.find_one({
-        "workspace_id": doc["workspace_id"],
-        "user_id": user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to download this document")
+    await require_service_permission(doc["workspace_id"], user.id, "documents", "read")
 
     # Clean HTML tags to text/markdown format or return as-is. We can return HTML as a .html file, or convert/return.
     # HTML is most complete because ProseMirror editor saves HTML content. Let's return as a clean HTML doc, or Markdown text.

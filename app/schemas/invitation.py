@@ -1,4 +1,4 @@
-﻿from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field
 from datetime import datetime
 from enum import Enum
 from typing import Optional, Dict
@@ -21,18 +21,24 @@ class ServicePermissions(BaseModel):
     forms: ServiceAccess = ServiceAccess.NONE
     qrcodes: ServiceAccess = ServiceAccess.NONE
     cards: ServiceAccess = ServiceAccess.NONE
+    invoices: ServiceAccess = ServiceAccess.NONE
+    emails: ServiceAccess = ServiceAccess.NONE
     tasks: ServiceAccess = ServiceAccess.NONE
     documents: ServiceAccess = ServiceAccess.NONE
     assets: ServiceAccess = ServiceAccess.NONE
+    settings: ServiceAccess = ServiceAccess.NONE
 
     def to_dict(self) -> Dict[str, str]:
         return {
             "forms": self.forms.value,
             "qrcodes": self.qrcodes.value,
             "cards": self.cards.value,
+            "invoices": self.invoices.value,
+            "emails": self.emails.value,
             "tasks": self.tasks.value,
             "documents": self.documents.value,
             "assets": self.assets.value,
+            "settings": self.settings.value,
         }
 
 

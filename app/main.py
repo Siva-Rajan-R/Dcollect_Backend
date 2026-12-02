@@ -33,8 +33,13 @@ app.add_middleware(
 )
 
 from app.api.v1.api import api_router
+from app.api.v1.notifications import websocket_workspace_endpoint
 
 app.include_router(api_router, prefix=settings.API_V1_STR)
+
+# Register WebSocket endpoints directly on app to guarantee root dispatch
+app.add_api_websocket_route("/api/v1/notifications/ws/workspace/{workspace_id}", websocket_workspace_endpoint)
+app.add_api_websocket_route("/notifications/ws/workspace/{workspace_id}", websocket_workspace_endpoint)
 
 from app.api.v1.qrcodes import redirect_qr
 app.add_api_route("/qrcodes/r/{short_id}", redirect_qr, methods=["GET"])

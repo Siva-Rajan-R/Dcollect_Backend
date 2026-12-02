@@ -1,7 +1,7 @@
 from typing import Any, List
 from fastapi import APIRouter, Depends, HTTPException, status
-from app.api.deps import get_current_active_user
-from app.schemas.workspace import WorkspaceCreate, Workspace, WorkspaceInDB
+from app.api.deps import get_current_active_user, require_service_permission
+from app.schemas.workspace import WorkspaceCreate, WorkspaceUpdate, Workspace, WorkspaceInDB
 from app.schemas.member import MemberInDB, Role
 from app.schemas.user import UserInDB
 from app.db.mongodb import db
@@ -178,7 +178,7 @@ async def read_workspace_stats(
 async def update_workspace(
     *,
     id: str,
-    workspace_in: WorkspaceCreate,
+    workspace_in: WorkspaceUpdate,
     current_user: UserInDB = Depends(get_current_active_user),
 ) -> Any:
     """
@@ -188,9 +188,8 @@ async def update_workspace(
     if not workspace_doc:
         raise HTTPException(status_code=404, detail="Workspace not found")
         
-    # Check ownership
-    if workspace_doc["owner_id"] != current_user.id:
-        raise HTTPException(status_code=403, detail="Only owners can edit workspace settings")
+    # Check settings write permission (Owners always have write)
+    await require_service_permission(id, current_user.id, "settings", "write")
         
     update_data = {}
     if workspace_in.name is not None:
@@ -198,7 +197,9 @@ async def update_workspace(
     if workspace_in.logo_url is not None:
         update_data["logo_url"] = workspace_in.logo_url
     if workspace_in.settings is not None:
-        update_data["settings"] = workspace_in.settings
+        existing_settings = workspace_doc.get("settings") or {}
+        merged_settings = {**existing_settings, **workspace_in.settings}
+        update_data["settings"] = merged_settings
         
     await db.db.workspaces.update_one({"_id": ObjectId(id)}, {"$set": update_data})
     
@@ -357,7 +358,7 @@ async def update_member_permissions(
         raise HTTPException(status_code=404, detail="Member not found in this workspace")
 
     service_permissions = payload.get("service_permissions", {})
-    valid_services = {"forms", "qrcodes", "cards", "tasks", "documents", "assets"}
+    valid_services = {"forms", "qrcodes", "cards", "invoices", "emails", "tasks", "documents", "assets", "settings"}
     valid_access = {"none", "read", "write"}
 
     # Validate and sanitise
@@ -493,9 +494,7 @@ async def get_workspace_task_options(
     id: str,
     current_user: UserInDB = Depends(get_current_active_user),
 ) -> Any:
-    member_check = await db.db.members.find_one({"workspace_id": id, "user_id": current_user.id})
-    if not member_check:
-        raise HTTPException(status_code=403, detail="Not enough permissions")
+    await require_service_permission(id, current_user.id, "tasks", "read")
 
     ws_doc = await db.db.workspaces.find_one({"_id": ObjectId(id)})
     if not ws_doc:
@@ -516,9 +515,7 @@ async def add_workspace_task_type(
     payload: dict,
     current_user: UserInDB = Depends(get_current_active_user),
 ) -> Any:
-    member_check = await db.db.members.find_one({"workspace_id": id, "user_id": current_user.id})
-    if not member_check:
-        raise HTTPException(status_code=403, detail="Not enough permissions")
+    await require_service_permission(id, current_user.id, "tasks", "write")
 
     name = payload.get("name", "").strip().lower()
     color = payload.get("color", "#3b82f6").strip()
@@ -549,9 +546,7 @@ async def add_workspace_task_priority(
     payload: dict,
     current_user: UserInDB = Depends(get_current_active_user),
 ) -> Any:
-    member_check = await db.db.members.find_one({"workspace_id": id, "user_id": current_user.id})
-    if not member_check:
-        raise HTTPException(status_code=403, detail="Not enough permissions")
+    await require_service_permission(id, current_user.id, "tasks", "write")
 
     name = payload.get("name", "").strip().lower()
     color = payload.get("color", "#f59e0b").strip()

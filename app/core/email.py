@@ -1,4 +1,4 @@
-﻿import logging
+import logging
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -63,9 +63,12 @@ SERVICE_LABELS = {
     "forms": "Forms",
     "qrcodes": "QR Codes",
     "cards": "Business Cards",
+    "invoices": "Sales & Invoices",
+    "emails": "Email Automation",
     "tasks": "Tasks Manager",
     "documents": "Documentation",
     "assets": "Asset Management",
+    "settings": "Settings",
 }
 
 def build_permissions_html(service_permissions: dict) -> str:

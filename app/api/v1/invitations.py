@@ -31,12 +31,11 @@ def _now() -> datetime.datetime:
 
 def _default_permissions_for_role(role: str) -> dict:
     """Return a sensible default service permissions dict for a given role."""
-    if role in ("Owner", "Admin", "Editor"):
-        return {k: "write" for k in ["forms", "qrcodes", "cards", "tasks", "documents", "assets"]}
-    if role == "Contributor":
-        return {k: "write" for k in ["forms", "qrcodes", "cards", "tasks", "documents", "assets"]}
+    all_services = ["forms", "qrcodes", "cards", "invoices", "emails", "tasks", "documents", "assets", "settings"]
+    if role in ("Owner", "Admin", "Editor", "Contributor"):
+        return {k: "write" for k in all_services}
     # Viewer / Guest → read only
-    return {k: "read" for k in ["forms", "qrcodes", "cards", "tasks", "documents", "assets"]}
+    return {k: "read" for k in all_services}
 
 
 async def _mark_expired_invitations(workspace_id: str):

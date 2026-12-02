@@ -1,6 +1,6 @@
 from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
-from app.api.deps import get_current_active_user
+from app.api.deps import get_current_active_user, get_optional_current_user, require_service_permission
 from app.schemas.form import FormCreate, Form, FormInDB, FormDetails, FormUpdate, PaginatedForms
 from app.schemas.field import FormFieldCreate, FormField, FormFieldInDB, FormFieldUpdate
 from app.schemas.user import UserInDB
@@ -19,12 +19,7 @@ async def create_form(
     """
     Create a new form in a workspace.
     """
-    member = await db.db.members.find_one({
-        "workspace_id": form_in.workspace_id,
-        "user_id": current_user.id
-    })
-    if not member or member.get("role") in ["Viewer", "Guest"]:
-        raise HTTPException(status_code=403, detail="Not enough permissions")
+    await require_service_permission(form_in.workspace_id, current_user.id, "forms", "write")
 
     new_form = FormInDB(
         **form_in.dict(),
@@ -46,12 +41,7 @@ async def read_forms(
     """
     Retrieve forms for a given workspace with pagination.
     """
-    member = await db.db.members.find_one({
-        "workspace_id": workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not enough permissions")
+    await require_service_permission(workspace_id, current_user.id, "forms", "read")
 
     total = await db.db.forms.count_documents({"workspace_id": workspace_id})
     skip = (page - 1) * limit
@@ -76,9 +66,10 @@ async def read_forms(
 @router.get("/public/{form_id}", response_model=FormDetails)
 async def read_public_form(
     form_id: str,
+    current_user: Optional[UserInDB] = Depends(get_optional_current_user),
 ) -> Any:
     """
-    Retrieve form details publicly (unauthenticated) if it is public.
+    Retrieve form details. If the form is private, require an authenticated workspace member.
     """
     try:
         oid = ObjectId(form_id)
@@ -89,10 +80,17 @@ async def read_public_form(
     if not form_doc:
         raise HTTPException(status_code=404, detail="Form not found")
 
-    # If form is private, raise error (defaulting settings to public if not set)
+    # If form is private, allow only logged-in workspace members
     is_public = form_doc.get("settings", {}).get("is_public", True)
     if not is_public:
-        raise HTTPException(status_code=403, detail="This form is private")
+        if not current_user:
+            raise HTTPException(status_code=403, detail="This form is private. Please sign in to access it.")
+        member = await db.db.members.find_one({
+            "workspace_id": form_doc["workspace_id"],
+            "user_id": current_user.id
+        })
+        if not member:
+            raise HTTPException(status_code=403, detail="This form is private. Only workspace members can access it.")
 
     fields_cursor = db.db.fields.find({"form_id": form_id}).sort("order", 1)
     fields = await fields_cursor.to_list(length=100)
@@ -122,6 +120,8 @@ async def read_form(
     form_doc = await db.db.forms.find_one({"_id": oid})
     if not form_doc:
         raise HTTPException(status_code=404, detail="Form not found")
+
+    await require_service_permission(form_doc["workspace_id"], current_user.id, "forms", "read")
 
     fields_cursor = db.db.fields.find({"form_id": form_id}).sort("order", 1)
     fields = await fields_cursor.to_list(length=100)
@@ -153,12 +153,7 @@ async def update_form(
     if not form_doc:
         raise HTTPException(status_code=404, detail="Form not found")
 
-    member = await db.db.members.find_one({
-        "workspace_id": form_doc["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member or member.get("role") in ["Viewer", "Guest"]:
-        raise HTTPException(status_code=403, detail="Not enough permissions")
+    await require_service_permission(form_doc["workspace_id"], current_user.id, "forms", "write")
 
     # Update form metadata
     update_data = {}
@@ -222,6 +217,8 @@ async def add_field(
     if not form_doc:
         raise HTTPException(status_code=404, detail="Form not found")
 
+    await require_service_permission(form_doc["workspace_id"], current_user.id, "forms", "write")
+
     new_field = FormFieldInDB(
         **field_in.dict()
     )
@@ -237,6 +234,10 @@ async def read_fields(
     """
     Retrieve fields for a form.
     """
+    form_doc = await db.db.forms.find_one({"_id": ObjectId(form_id)})
+    if not form_doc:
+        raise HTTPException(status_code=404, detail="Form not found")
+    await require_service_permission(form_doc["workspace_id"], current_user.id, "forms", "read")
     fields_cursor = db.db.fields.find({"form_id": form_id}).sort("order", 1)
     fields = await fields_cursor.to_list(length=100)
     return [FormField(**field) for field in fields]
@@ -259,13 +260,10 @@ async def delete_form(
     if not form_doc:
         raise HTTPException(status_code=404, detail="Form not found")
 
+    await require_service_permission(form_doc["workspace_id"], current_user.id, "forms", "read")
+
     # Check permissions
-    member = await db.db.members.find_one({
-        "workspace_id": form_doc["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member or member.get("role") in ["Viewer", "Guest"]:
-        raise HTTPException(status_code=403, detail="Not enough permissions")
+    await require_service_permission(form_doc["workspace_id"], current_user.id, "forms", "write")
 
     # Delete form fields
     await db.db.fields.delete_many({"form_id": form_id})

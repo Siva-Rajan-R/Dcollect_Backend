@@ -25,6 +25,7 @@ class FieldOptions(BaseModel):
     max: Optional[float] = None
     max_size: Optional[int] = 5
     max_files: Optional[int] = 1
+    text_case: Optional[str] = "none" # none, uppercase, lowercase, capitalize
 
 class FormFieldBase(BaseModel):
     name: str

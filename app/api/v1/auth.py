@@ -1,11 +1,15 @@
 from datetime import timedelta
-from typing import Any
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Any, Optional
+import urllib.parse
+from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from app.core.config import settings
 from app.core.security import create_access_token, get_password_hash, verify_password
 from app.schemas.token import Token
 from app.schemas.user import UserCreate, User, UserInDB
+from app.schemas.dauth import DAuthCallbackRequest, DAuthUrlResponse
+from app.core.dauth import get_dauth_auth_url, process_dauth_login
 from app.db.mongodb import db
 from app.api.deps import get_current_active_user
 
@@ -105,3 +109,66 @@ async def read_current_user(
     Get current user.
     """
     return User(**current_user.dict(by_alias=True))
+
+@router.get("/dauth/url", response_model=DAuthUrlResponse)
+async def get_dauth_url(flow_type: str = "signin") -> Any:
+    """
+    Get the DAuth authorization URL from Debuggers DAuth service.
+    """
+    url = await get_dauth_auth_url(flow_type=flow_type)
+    return {"url": url}
+
+@router.post("/dauth/callback", response_model=Token)
+@router.post("/dauth/login", response_model=Token)
+@router.post("/callback", response_model=Token)
+async def dauth_callback_post(data: DAuthCallbackRequest) -> Any:
+    """
+    Exchange DAuth token_id for application JWT token (SPA frontend flow).
+    """
+    token_identifier = data.token_id or data.code
+    if not token_identifier:
+        raise HTTPException(status_code=400, detail="Missing token_id or authorization code")
+    result = await process_dauth_login(token_id=token_identifier)
+    return result
+
+@router.get("/dauth/callback")
+@router.get("/callback")
+async def dauth_callback_get(
+    token_id: Optional[str] = None,
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+    error_description: Optional[str] = None
+) -> Any:
+    """
+    Direct callback redirect handler from DAuth (Server-side redirect flow).
+    """
+    frontend_base = settings.FRONTEND_URL.rstrip("/")
+    if error:
+        err_msg = error_description or error
+        return RedirectResponse(url=f"{frontend_base}/login?error={urllib.parse.quote(err_msg)}")
+        
+    token_identifier = token_id or code
+    if not token_identifier:
+        return RedirectResponse(url=f"{frontend_base}/login?error=Missing+token_id")
+        
+    try:
+        result = await process_dauth_login(token_id=token_identifier)
+        token = result["access_token"]
+        return RedirectResponse(url=f"{frontend_base}/auth/callback?token={token}")
+    except Exception as e:
+        return RedirectResponse(url=f"{frontend_base}/login?error={urllib.parse.quote(str(e))}")
+
+@router.post("/dauth/verify-signin")
+@router.post("/verify-signin")
+async def dauth_verify_signin(request: Request) -> Any:
+    """
+    Verification webhook called by DAuth portal on user sign-in submission.
+    Returns 200 to approve credential submission.
+    """
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    return {"status": "success", "message": "Verification approved", "data": payload}
+

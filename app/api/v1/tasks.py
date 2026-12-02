@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from typing import Any, List
-from app.api.deps import get_current_active_user
+from app.api.deps import get_current_active_user, require_service_permission
 from app.schemas.user import UserInDB
 from app.schemas.task import TaskCreate, TaskUpdate, Task
 from app.db.mongodb import db
@@ -15,12 +15,7 @@ async def create_task(
     task_in: TaskCreate,
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
-    member = await db.db.members.find_one({
-        "workspace_id": task_in.workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not a member of this workspace")
+    await require_service_permission(task_in.workspace_id, current_user.id, "tasks", "write")
 
     new_task = task_in.dict()
     new_task["created_by"] = current_user.id
@@ -79,12 +74,7 @@ async def list_workspace_tasks(
     workspace_id: str,
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
-    member = await db.db.members.find_one({
-        "workspace_id": workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not a member of this workspace")
+    await require_service_permission(workspace_id, current_user.id, "tasks", "read")
 
     cursor = db.db.tasks.find({"workspace_id": workspace_id})
     items = await cursor.to_list(length=200)
@@ -107,12 +97,7 @@ async def update_task(
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    member = await db.db.members.find_one({
-        "workspace_id": task["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to edit this task")
+    await require_service_permission(task["workspace_id"], current_user.id, "tasks", "write")
 
     update_data = task_in.dict(exclude_unset=True)
     update_data["updated_at"] = datetime.datetime.utcnow()
@@ -180,12 +165,7 @@ async def delete_task(
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    member = await db.db.members.find_one({
-        "workspace_id": task["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to delete this task")
+    await require_service_permission(task["workspace_id"], current_user.id, "tasks", "write")
 
     await db.db.tasks.delete_one({"_id": ObjectId(id)})
     return {"status": "success", "message": "Task deleted successfully"}

@@ -12,6 +12,11 @@ class WorkspaceBase(BaseModel):
 class WorkspaceCreate(WorkspaceBase):
     pass
 
+class WorkspaceUpdate(BaseModel):
+    name: Optional[str] = None
+    logo_url: Optional[str] = None
+    settings: Optional[dict[str, Any]] = None
+
 class WorkspaceInDB(WorkspaceBase):
     id: Optional[str] = Field(default=None, alias="_id")
     owner_id: str

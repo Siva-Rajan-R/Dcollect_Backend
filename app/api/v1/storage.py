@@ -1,10 +1,11 @@
 import uuid
 import io
+import re
 import zipfile
 from typing import Any, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Header
-from fastapi.responses import RedirectResponse, StreamingResponse
-from app.api.deps import get_current_active_user
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Header, Request, Query
+from fastapi.responses import RedirectResponse, StreamingResponse, HTMLResponse
+from app.api.deps import get_current_active_user, require_service_permission
 from app.schemas.attachment import Attachment, AttachmentInDB
 from app.schemas.folder import Folder, FolderCreate, FolderUpdate
 from app.schemas.user import UserInDB
@@ -92,13 +93,8 @@ async def create_folder(
     folder_in: FolderCreate,
     current_user: UserInDB = Depends(get_current_active_user),
 ) -> Any:
-    # Verify member status in workspace
-    member = await db.db.members.find_one({
-        "workspace_id": folder_in.workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not a member of this workspace")
+    # Verify member status and assets write permission in workspace
+    await require_service_permission(folder_in.workspace_id, current_user.id, "assets", "write")
 
     # Enforce unique folder names constraint under same parent folder and same type
     p_id = folder_in.parent_folder_id if folder_in.parent_folder_id and folder_in.parent_folder_id != "null" else None
@@ -129,23 +125,41 @@ async def list_workspace_folders(
     folder_type: Optional[str] = None,
     current_user: UserInDB = Depends(get_current_active_user),
 ) -> Any:
-    member = await db.db.members.find_one({
-        "workspace_id": workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not a member of this workspace")
+    await require_service_permission(workspace_id, current_user.id, "assets", "read")
 
     query: dict = {"workspace_id": workspace_id}
     if folder_type:
         query["folder_type"] = folder_type
 
     cursor = db.db.folders.find(query)
-    items = await cursor.to_list(length=200)
+    items = await cursor.to_list(length=500)
+
+    # Filter out owner-only folders created by other users
+    accessible_folders = []
     for it in items:
-        if "_id" in it:
-            it["_id"] = str(it["_id"])
-    return [Folder(**it) for it in items]
+        if it.get("access_level") == "owner" and str(it.get("created_by")) != str(current_user.id):
+            continue
+        accessible_folders.append(it)
+
+    # Compute folder size and file count across attachments, filtering out owner-only attachments of other users
+    all_attachments = await db.db.attachments.find({}).to_list(length=3000)
+    attachments_by_folder = {}
+    for att in all_attachments:
+        if att.get("access_level") == "owner" and str(att.get("uploaded_by")) != str(current_user.id):
+            continue
+        f_id = att.get("folder_id")
+        if f_id:
+            attachments_by_folder.setdefault(str(f_id), []).append(att)
+
+    result = []
+    for it in accessible_folders:
+        f_id_str = str(it["_id"])
+        it["_id"] = f_id_str
+        folder_atts = attachments_by_folder.get(f_id_str, [])
+        it["file_count"] = len(folder_atts)
+        it["total_size"] = sum(int(a.get("size", 0) or 0) for a in folder_atts)
+        result.append(Folder(**it))
+    return result
 
 @router.put("/folders/{id}", response_model=Folder)
 async def update_folder(
@@ -161,12 +175,7 @@ async def update_folder(
     if not folder:
         raise HTTPException(status_code=404, detail="Folder not found")
 
-    member = await db.db.members.find_one({
-        "workspace_id": folder["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to edit this folder")
+    await require_service_permission(folder["workspace_id"], current_user.id, "assets", "write")
 
     update_data = folder_in.dict(exclude_unset=True)
     await db.db.folders.update_one({"_id": ObjectId(id)}, {"$set": update_data})
@@ -196,12 +205,7 @@ async def delete_folder(
     if not folder:
         raise HTTPException(status_code=404, detail="Folder not found")
 
-    member = await db.db.members.find_one({
-        "workspace_id": folder["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to delete this folder")
+    await require_service_permission(folder["workspace_id"], current_user.id, "assets", "write")
 
     parent_id = folder.get("parent_folder_id")
     await db.db.folders.delete_one({"_id": ObjectId(id)})
@@ -233,6 +237,17 @@ async def upload_file(
     file: UploadFile = File(...),
     current_user: UserInDB = Depends(get_current_active_user),
 ) -> Any:
+    if workspace_id:
+        await require_service_permission(workspace_id, current_user.id, "assets", "write")
+    elif folder_id:
+        try:
+            f_doc = await db.db.folders.find_one({"_id": ObjectId(folder_id)})
+            if f_doc and f_doc.get("workspace_id"):
+                await require_service_permission(f_doc["workspace_id"], current_user.id, "assets", "write")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
     minio_client = get_minio_client()
     
     # Ensure bucket exists
@@ -264,12 +279,20 @@ async def upload_file(
         if auto_id:
             resolved_folder_id = auto_id
 
+    # Compute real file size from MinIO or uploaded stream
+    file_size = 0
+    try:
+        stat = minio_client.stat_object(BUCKET_NAME, object_name)
+        file_size = stat.size
+    except Exception:
+        file_size = getattr(file, "size", 0) or 0
+
     new_attachment = AttachmentInDB(
         record_id=record_id,
         field_id=field_id,
         file_name=file.filename,
         minio_path=object_name,
-        size=0,
+        size=file_size,
         mime_type=file.content_type,
         folder_id=resolved_folder_id,
         access_level=access_level,
@@ -326,12 +349,20 @@ async def upload_file_public(
         if auto_id:
             resolved_folder_id = auto_id
 
+    # Compute real file size from MinIO or uploaded stream
+    file_size = 0
+    try:
+        stat = minio_client.stat_object(BUCKET_NAME, object_name)
+        file_size = stat.size
+    except Exception:
+        file_size = getattr(file, "size", 0) or 0
+
     new_attachment = AttachmentInDB(
         record_id=record_id,
         field_id=field_id,
         file_name=file.filename,
         minio_path=object_name,
-        size=0,
+        size=file_size,
         mime_type=file.content_type,
         folder_id=resolved_folder_id,
         access_level="public",
@@ -358,6 +389,20 @@ async def update_attachment_permissions(
         
     if not att:
         raise HTTPException(status_code=404, detail="Attachment not found")
+
+    if att.get("folder_id"):
+        try:
+            f_doc = await db.db.folders.find_one({"_id": ObjectId(att["folder_id"])})
+            if f_doc and f_doc.get("workspace_id"):
+                await require_service_permission(f_doc["workspace_id"], current_user.id, "assets", "write")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+    elif att.get("record_id") and ObjectId.is_valid(att["record_id"]):
+        ws_doc = await db.db.workspaces.find_one({"_id": ObjectId(att["record_id"])})
+        if ws_doc:
+            await require_service_permission(str(ws_doc["_id"]), current_user.id, "assets", "write")
 
     update_fields = {}
     if "access_level" in payload:
@@ -387,6 +432,20 @@ async def delete_attachment(
     if not att:
         raise HTTPException(status_code=404, detail="Attachment not found")
 
+    if att.get("folder_id"):
+        try:
+            f_doc = await db.db.folders.find_one({"_id": ObjectId(att["folder_id"])})
+            if f_doc and f_doc.get("workspace_id"):
+                await require_service_permission(f_doc["workspace_id"], current_user.id, "assets", "write")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+    elif att.get("record_id") and ObjectId.is_valid(att["record_id"]):
+        ws_doc = await db.db.workspaces.find_one({"_id": ObjectId(att["record_id"])})
+        if ws_doc:
+            await require_service_permission(str(ws_doc["_id"]), current_user.id, "assets", "write")
+
     await db.db.attachments.delete_one({"_id": ObjectId(id)})
     return {"status": "success", "message": "File deleted successfully"}
 
@@ -396,9 +455,34 @@ async def download_file(
     current_user: UserInDB = Depends(get_current_active_user),
 ) -> Any:
     from bson import ObjectId
-    attachment_doc = await db.db.attachments.find_one({"_id": ObjectId(attachment_id)})
+    try:
+        attachment_doc = await db.db.attachments.find_one({"_id": ObjectId(attachment_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid Attachment ID")
     if not attachment_doc:
         raise HTTPException(status_code=404, detail="Attachment not found")
+
+    folder = None
+    if attachment_doc.get("folder_id"):
+        try:
+            folder = await db.db.folders.find_one({"_id": ObjectId(attachment_doc["folder_id"])})
+        except Exception:
+            folder = None
+
+    effective_access = attachment_doc.get("access_level", "public")
+    if folder:
+        folder_access = folder.get("access_level", "members")
+        if folder_access == "owner":
+            effective_access = "owner"
+        elif folder_access == "members" and effective_access == "public":
+            effective_access = "members"
+
+    if effective_access == "owner":
+        is_owner = (str(attachment_doc.get("uploaded_by")) == str(current_user.id))
+        if not is_owner and folder and str(folder.get("created_by")) == str(current_user.id):
+            is_owner = True
+        if not is_owner:
+            raise HTTPException(status_code=403, detail="Only the file owner has access to this asset")
         
     minio_client = get_minio_client()
     url = minio_client.presigned_get_object(
@@ -414,6 +498,7 @@ async def download_file(
 @router.get("/download/public/{attachment_id}")
 async def download_file_public(
     attachment_id: str,
+    request: Request,
     token: Optional[str] = None,
     authorization: Optional[str] = Header(None)
 ) -> Any:
@@ -425,30 +510,182 @@ async def download_file_public(
         
     if not attachment_doc:
         raise HTTPException(status_code=404, detail="Attachment not found")
-        
-    access = attachment_doc.get("access_level", "public")
-    
+
+    # Resolve parent folder to enforce inherited privacy
+    folder = None
+    if attachment_doc.get("folder_id"):
+        try:
+            folder = await db.db.folders.find_one({"_id": ObjectId(attachment_doc["folder_id"])})
+        except Exception:
+            folder = None
+
+    # Compute effective access: if parent folder is private/restricted, file inherits that protection
+    effective_access = attachment_doc.get("access_level", "public")
+    if folder:
+        folder_access = folder.get("access_level", "members")
+        if folder_access == "owner":
+            effective_access = "owner"
+        elif folder_access == "members" and effective_access == "public":
+            effective_access = "members"
+
+    accept_header = request.headers.get("accept", "")
+    is_html_request = "text/html" in accept_header
+
     # Enforce permissions
-    if access in ["members", "owner"]:
+    if effective_access in ["members", "owner"]:
         user = await get_user_from_token_or_header(authorization, token)
         if not user:
+            if is_html_request:
+                return HTMLResponse(
+                    status_code=401,
+                    content="""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Access Restricted | DCollect Assets</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; box-sizing: border-box; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 40px; max-width: 440px; text-align: center; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.5); }
+    .icon { width: 56px; height: 56px; background: rgba(239, 68, 68, 0.15); color: #f87171; border-radius: 50%; display: flex; align-items: center; justify-content: center; margin: 0 auto 20px; font-size: 26px; }
+    h1 { font-size: 20px; font-weight: 800; margin: 0 0 10px; color: #ffffff; }
+    p { font-size: 13px; color: #94a3b8; line-height: 1.6; margin: 0 0 20px; }
+    .badge { display: inline-block; background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); padding: 4px 12px; border-radius: 999px; font-size: 11px; font-weight: 700; text-transform: uppercase; margin-bottom: 16px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">🔒</div>
+    <div class="badge">Permission Required</div>
+    <h1>Access Restricted</h1>
+    <p>This asset is protected under <strong>Workspace Security Policies</strong>. Direct unauthenticated access is forbidden in incognito or anonymous browsing.</p>
+  </div>
+</body>
+</html>"""
+                )
             raise HTTPException(status_code=401, detail="Authentication required for this secure asset")
         
-        # If Owner: only the uploader can access
-        if access == "owner" and attachment_doc.get("uploaded_by") != user.id:
-            raise HTTPException(status_code=403, detail="Only the file owner has access to this asset")
+        # If Owner: only the uploader or folder creator can access
+        if effective_access == "owner":
+            is_owner = (str(attachment_doc.get("uploaded_by")) == str(user.id))
+            if not is_owner and folder and str(folder.get("created_by")) == str(user.id):
+                is_owner = True
+            if not is_owner:
+                if is_html_request:
+                    return HTMLResponse(
+                        status_code=403,
+                        content="""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"><title>403 Forbidden | DCollect</title>
+  <style>
+    body { font-family: -apple-system, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 40px; max-width: 440px; text-align: center; }
+    .icon { font-size: 32px; margin-bottom: 16px; }
+    h1 { font-size: 20px; margin: 0 0 10px; }
+    p { font-size: 13px; color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">🚫</div>
+    <h1>Access Denied</h1>
+    <p>Only the owner who uploaded this asset has permission to view or download it.</p>
+  </div>
+</body>
+</html>"""
+                    )
+                raise HTTPException(status_code=403, detail="Only the file owner has access to this asset")
+
+        # If Members: verify workspace membership
+        elif effective_access == "members":
+            # If the user is the uploader, they always have access
+            if str(attachment_doc.get("uploaded_by")) != str(user.id):
+                workspace_id = None
+                if folder:
+                    workspace_id = folder.get("workspace_id")
+                if not workspace_id and attachment_doc.get("record_id"):
+                    rec_id = attachment_doc["record_id"]
+                    if ObjectId.is_valid(rec_id):
+                        ws = await db.db.workspaces.find_one({"_id": ObjectId(rec_id)})
+                        if ws:
+                            workspace_id = str(ws["_id"])
+                        else:
+                            doc = await db.db.documents.find_one({"_id": ObjectId(rec_id)})
+                            if doc:
+                                workspace_id = doc.get("workspace_id")
+                            else:
+                                form = await db.db.forms.find_one({"_id": ObjectId(rec_id)})
+                                if form:
+                                    workspace_id = form.get("workspace_id")
+                    elif rec_id == "documents":
+                        user_membership = await db.db.members.find_one({"user_id": user.id})
+                        if user_membership:
+                            workspace_id = user_membership.get("workspace_id")
+
+                if workspace_id:
+                    member = await db.db.members.find_one({
+                        "workspace_id": workspace_id,
+                        "user_id": user.id
+                    })
+                    if not member:
+                        if is_html_request:
+                            return HTMLResponse(
+                                status_code=403,
+                                content="""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"><title>403 Forbidden | DCollect</title>
+  <style>
+    body { font-family: -apple-system, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 40px; max-width: 440px; text-align: center; }
+    .icon { font-size: 32px; margin-bottom: 16px; }
+    h1 { font-size: 20px; margin: 0 0 10px; }
+    p { font-size: 13px; color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">🔒</div>
+    <h1>Members Only</h1>
+    <p>You must be an active member of this workspace to access this asset.</p>
+  </div>
+</body>
+</html>"""
+                            )
+                        raise HTTPException(status_code=403, detail="Access denied: You are not a member of this workspace")
+                else:
+                    user_ws = await db.db.members.find_one({"user_id": user.id})
+                    if not user_ws:
+                        raise HTTPException(status_code=403, detail="Access denied: Restricted asset")
             
+    # Stream the file directly so image preview URLs work reliably without broken images
     minio_client = get_minio_client()
-    url = minio_client.presigned_get_object(
-        bucket_name=BUCKET_NAME,
-        object_name=attachment_doc["minio_path"]
-    )
-    if "minio:" in url:
-        url = url.replace("minio:9000", "localhost:9000")
-    elif "127.0.0.1:" in url:
-        url = url.replace("127.0.0.1:9000", "localhost:9000")
-        
-    return RedirectResponse(url=url)
+    mime_type = attachment_doc.get("mime_type") or "application/octet-stream"
+    filename = attachment_doc.get("file_name") or "file"
+    try:
+        minio_response = minio_client.get_object(
+            bucket_name=BUCKET_NAME,
+            object_name=attachment_doc["minio_path"]
+        )
+        return StreamingResponse(
+            minio_response.stream(32 * 1024),
+            media_type=mime_type,
+            headers={
+                "Content-Disposition": f'inline; filename="{filename}"',
+                "Cache-Control": "public, max-age=3600"
+            }
+        )
+    except Exception:
+        url = minio_client.presigned_get_object(
+            bucket_name=BUCKET_NAME,
+            object_name=attachment_doc["minio_path"]
+        )
+        if "minio:" in url:
+            url = url.replace("minio:9000", "localhost:9000")
+        elif "127.0.0.1:" in url:
+            url = url.replace("127.0.0.1:9000", "localhost:9000")
+        return RedirectResponse(url=url)
 
 @router.get("/record/{record_id}", response_model=List[Attachment])
 async def get_record_attachments(
@@ -456,54 +693,91 @@ async def get_record_attachments(
     current_user: UserInDB = Depends(get_current_active_user),
 ) -> Any:
     cursor = db.db.attachments.find({"record_id": record_id})
-    attachments = await cursor.to_list(length=100)
+    attachments = await cursor.to_list(length=200)
+
+    f_ids = [ObjectId(a["folder_id"]) for a in attachments if a.get("folder_id") and ObjectId.is_valid(a["folder_id"])]
+    folders = await db.db.folders.find({"_id": {"$in": f_ids}}).to_list(length=100) if f_ids else []
+    folders_by_id = {str(f["_id"]): f for f in folders}
+
+    visible = []
     for att in attachments:
+        # Check direct owner restriction
+        if att.get("access_level") == "owner" and str(att.get("uploaded_by")) != str(current_user.id):
+            continue
+        # Check folder inheritance
+        f_id = att.get("folder_id")
+        if f_id:
+            parent_folder = folders_by_id.get(str(f_id))
+            if parent_folder and parent_folder.get("access_level") == "owner" and str(parent_folder.get("created_by")) != str(current_user.id):
+                continue
         if "_id" in att:
             att["_id"] = str(att["_id"])
-    return [Attachment(**att) for att in attachments]
+        visible.append(Attachment(**att))
+    return visible
 
 @router.get("/workspace/{workspace_id}", response_model=List[Attachment])
 async def get_workspace_attachments(
     workspace_id: str,
+    search: Optional[str] = None,
+    limit: int = Query(500, ge=1, le=1000),
     current_user: UserInDB = Depends(get_current_active_user),
 ) -> Any:
     # Find all attachments belonging to this workspace (via matching member workspace validation)
-    member = await db.db.members.find_one({
-        "workspace_id": workspace_id,
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to access this workspace")
+    await require_service_permission(workspace_id, current_user.id, "assets", "read")
 
     # In our uploads, we saved record_id="documents" or workspace_id/form_id/etc.
     # To associate files with a workspace, we fetch all files uploaded by members of this workspace, 
     # or files associated with records in this workspace, or simply look up files in the workspace.
-    # Let's filter files that match the record_id="documents" (which are created in documents) 
-    # or generic workspace assets.
-    # Since documents have workspace_id, we can look up documents in the workspace:
     docs = await db.db.documents.find({"workspace_id": workspace_id}).to_list(length=500)
     doc_ids = [str(d["_id"]) for d in docs]
     
     # Query files where record_id is "documents" or folder matches folders in the workspace, 
     # or the upload record matches a document ID in the workspace
-    folders = await db.db.folders.find({"workspace_id": workspace_id}).to_list(length=100)
-    folder_ids = [str(f["_id"]) for f in folders]
+    folders = await db.db.folders.find({"workspace_id": workspace_id}).to_list(length=500)
+    folders_by_id = {str(f["_id"]): f for f in folders}
+    folder_ids = list(folders_by_id.keys())
     
-    query = {
-        "$or": [
-            {"folder_id": {"$in": folder_ids}},
-            {"field_id": {"$in": doc_ids}},
-            {"record_id": workspace_id},
-            {"record_id": "documents"} # Default document assets
-        ]
-    }
+    base_or = [
+        {"folder_id": {"$in": folder_ids}},
+        {"field_id": {"$in": doc_ids}},
+        {"record_id": workspace_id},
+        {"record_id": "documents"} # Default document assets
+    ]
+    if search and search.strip():
+        escaped = re.escape(search.strip())
+        query = {
+            "$and": [
+                {"$or": base_or},
+                {"$or": [
+                    {"file_name": {"$regex": escaped, "$options": "i"}},
+                    {"mime_type": {"$regex": escaped, "$options": "i"}},
+                ]}
+            ]
+        }
+    else:
+        query = {"$or": base_or}
     
-    cursor = db.db.attachments.find(query)
-    attachments = await cursor.to_list(length=500)
+    cursor = db.db.attachments.find(query).sort("uploaded_at", -1)
+    attachments = await cursor.to_list(length=limit)
+
+    visible_attachments = []
     for att in attachments:
-      if "_id" in att:
-        att["_id"] = str(att["_id"])
-    return [Attachment(**att) for att in attachments]
+        # Check direct owner restriction: if asset has access_level == "owner", it must ONLY be visible to the user who uploaded it
+        if att.get("access_level") == "owner" and str(att.get("uploaded_by")) != str(current_user.id):
+            continue
+            
+        # Check folder inheritance: if file's folder has access_level == "owner" and created_by != current_user.id, hide it
+        f_id = att.get("folder_id")
+        if f_id:
+            parent_folder = folders_by_id.get(str(f_id))
+            if parent_folder and parent_folder.get("access_level") == "owner" and str(parent_folder.get("created_by")) != str(current_user.id):
+                continue
+
+        if "_id" in att:
+            att["_id"] = str(att["_id"])
+        visible_attachments.append(Attachment(**att))
+
+    return visible_attachments
 
 @router.get("/folders/{id}/zip")
 async def download_folder_zip(
@@ -518,12 +792,7 @@ async def download_folder_zip(
     if not root_folder:
         raise HTTPException(status_code=404, detail="Folder not found")
 
-    member = await db.db.members.find_one({
-        "workspace_id": root_folder["workspace_id"],
-        "user_id": current_user.id
-    })
-    if not member:
-        raise HTTPException(status_code=403, detail="Not authorized to download this folder")
+    await require_service_permission(root_folder["workspace_id"], current_user.id, "assets", "read")
 
     # In-memory ZIP buffer
     zip_buffer = io.BytesIO()
