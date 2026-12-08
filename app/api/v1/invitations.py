@@ -124,7 +124,7 @@ async def create_invitation(
     )
     workspace_name = workspace.get("name", "DCollect Workspace")
 
-    email_sent = await send_invitation_email(
+    email_sent, email_error = await send_invitation_email(
         to_email=email,
         inviter_name=inviter_name,
         workspace_name=workspace_name,
@@ -140,9 +140,15 @@ async def create_invitation(
 
     return {
         "status": "invited",
-        "message": "Invitation created. Email sent." if email_sent else "Invitation created. Email not sent (SMTP not configured) — use the accept_url below.",
+        "email_sent": email_sent,
+        "email_error": email_error,
+        "message": (
+            f"Invitation email sent to {email}."
+            if email_sent
+            else "Invitation created. Email delivery failed. Share the invite link below."
+        ),
         "type": "invitation",
-        "accept_url": accept_url,  # useful for testing when SMTP is off
+        "accept_url": accept_url,
         "invitation_id": str(result.inserted_id),
     }
 
@@ -209,12 +215,11 @@ async def accept_invitation(token: str) -> Any:
         raise HTTPException(status_code=404, detail="Invalid or already-used invitation link.")
 
     if inv["status"] == InvitationStatus.ACCEPTED:
-        # Already accepted — redirect to login
-        return RedirectResponse(url=f"{settings.FRONTEND_URL}/login?invite=already_accepted")
+        return RedirectResponse(url=f"{settings.FRONTEND_URL}/invite/accept?invite=already_accepted")
 
     if inv["status"] == InvitationStatus.EXPIRED or inv["expires_at"] < _now():
         await db.db.invitations.update_one({"_id": inv["_id"]}, {"$set": {"status": InvitationStatus.EXPIRED}})
-        return RedirectResponse(url=f"{settings.FRONTEND_URL}/login?invite=expired&email={inv['email']}")
+        return RedirectResponse(url=f"{settings.FRONTEND_URL}/invite/accept?invite=expired&email={inv['email']}")
 
     # Check if user already has an account with this email
     user_doc = await db.db.users.find_one({"email": inv["email"]})
@@ -237,14 +242,10 @@ async def accept_invitation(token: str) -> Any:
             {"_id": inv["_id"]},
             {"$set": {"status": InvitationStatus.ACCEPTED, "accepted_at": _now(), "token": ""}},
         )
-        return RedirectResponse(url=f"{settings.FRONTEND_URL}/login?invite=accepted&workspace={inv['workspace_id']}")
+        return RedirectResponse(url=f"{settings.FRONTEND_URL}/invite/accept?invite=accepted&workspace={inv['workspace_id']}")
 
-    # User does not exist → redirect to register page with prefilled email
-    # Invalidate token after click so they must register first, then owner re-invites
-    # OR: store a "pre-accept" marker and let them register → we auto-accept on registration
-    # Simple approach: redirect to register with context, mark invitation as "click_pending"
     return RedirectResponse(
-        url=f"{settings.FRONTEND_URL}/login?invite=register&email={inv['email']}&token={token}"
+        url=f"{settings.FRONTEND_URL}/invite/accept?invite=register&email={inv['email']}&token={token}"
     )
 
 
@@ -291,7 +292,7 @@ async def resend_invitation(
         else current_user.email.split("@")[0]
     )
 
-    email_sent = await send_invitation_email(
+    email_sent, email_error = await send_invitation_email(
         to_email=inv["email"],
         inviter_name=inviter_name,
         workspace_name=workspace_name,
@@ -306,7 +307,13 @@ async def resend_invitation(
 
     return {
         "status": "resent",
-        "message": "Invitation resent." if email_sent else "Invitation updated. SMTP not configured — use accept_url below.",
+        "email_sent": email_sent,
+        "email_error": email_error,
+        "message": (
+            f"Invitation email resent to {inv['email']}."
+            if email_sent
+            else "Invitation updated. Email delivery failed. Share the invite link below."
+        ),
         "accept_url": accept_url,
     }
 

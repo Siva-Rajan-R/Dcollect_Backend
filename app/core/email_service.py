@@ -5,6 +5,7 @@ import aiosmtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
+from email.mime.image import MIMEImage
 import httpx
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,9 @@ async def send_single_email(
         password = config.get("smtp_password")
         security = config.get("smtp_security", "tls").lower()
 
+        inline_attachments = [att for att in (attachments or []) if att.get("inline")]
+        regular_attachments = [att for att in (attachments or []) if not att.get("inline")]
+
         msg = MIMEMultipart("mixed")
         msg["Subject"] = subject
         msg["From"] = from_header
@@ -47,7 +51,7 @@ async def send_single_email(
         if reply_to:
             msg["Reply-To"] = reply_to
 
-        # Body part
+        # Body part (wrapped in multipart/related when inline CID images are present)
         alt_part = MIMEMultipart("alternative")
         is_html = body_type == "html" or bool(re.search(r"<\/?[a-z][\s\S]*>", body_content, re.IGNORECASE))
         if is_html:
@@ -58,11 +62,32 @@ async def send_single_email(
             html_version = f"<!DOCTYPE html><html><body style='font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,sans-serif;font-size:14px;line-height:1.6;color:#1e293b;padding:16px;'>{body_content.replace(chr(10), '<br/>')}</body></html>"
             alt_part.attach(MIMEText(body_content, "plain", "utf-8"))
             alt_part.attach(MIMEText(html_version, "html", "utf-8"))
-        msg.attach(alt_part)
 
-        # Attachments
-        if attachments:
-            for att in attachments:
+        if inline_attachments:
+            related_part = MIMEMultipart("related")
+            related_part.attach(alt_part)
+            for att in inline_attachments:
+                fname = att.get("filename", "logo.png")
+                raw_data = att.get("content", b"")
+                content_type = att.get("content_type", "image/png")
+                content_id = att.get("content_id", fname)
+                if isinstance(raw_data, str):
+                    raw_data = raw_data.encode("utf-8")
+                if content_type.startswith("image/"):
+                    img_subtype = content_type.split("/", 1)[1]
+                    img_part = MIMEImage(raw_data, _subtype=img_subtype)
+                else:
+                    img_part = MIMEApplication(raw_data)
+                img_part.add_header("Content-ID", f"<{content_id}>")
+                img_part.add_header("Content-Disposition", "inline", filename=fname)
+                related_part.attach(img_part)
+            msg.attach(related_part)
+        else:
+            msg.attach(alt_part)
+
+        # Regular file attachments
+        if regular_attachments:
+            for att in regular_attachments:
                 fname = att.get("filename", "document.pdf")
                 raw_data = att.get("content", b"")
                 content_type = att.get("content_type", "application/pdf")
@@ -114,10 +139,13 @@ async def send_single_email(
                 raw_data = att.get("content", "")
                 if isinstance(raw_data, str):
                     raw_data = raw_data.encode("utf-8")
-                resend_att.append({
+                item: Dict[str, Any] = {
                     "filename": att.get("filename", "attachment.html"),
-                    "content": base64.b64encode(raw_data).decode("ascii")
-                })
+                    "content": base64.b64encode(raw_data).decode("ascii"),
+                }
+                if att.get("inline") and att.get("content_id"):
+                    item["content_id"] = att["content_id"]
+                resend_att.append(item)
             payload["attachments"] = resend_att
 
         async with httpx.AsyncClient(timeout=20.0) as client:
@@ -157,12 +185,15 @@ async def send_single_email(
                 raw_data = att.get("content", "")
                 if isinstance(raw_data, str):
                     raw_data = raw_data.encode("utf-8")
-                sg_att.append({
+                sg_item: Dict[str, Any] = {
                     "content": base64.b64encode(raw_data).decode("ascii"),
                     "filename": att.get("filename", "attachment.html"),
                     "type": att.get("content_type", "text/html"),
-                    "disposition": "attachment"
-                })
+                    "disposition": "inline" if att.get("inline") else "attachment",
+                }
+                if att.get("inline") and att.get("content_id"):
+                    sg_item["content_id"] = att["content_id"]
+                sg_att.append(sg_item)
             payload["attachments"] = sg_att
 
         async with httpx.AsyncClient(timeout=20.0) as client:
@@ -201,7 +232,9 @@ async def send_single_email(
                 raw_data = att.get("content", b"")
                 if isinstance(raw_data, str):
                     raw_data = raw_data.encode("utf-8")
-                files.append(("attachment", (att.get("filename", "attachment.pdf"), raw_data, att.get("content_type", "application/pdf"))))
+                field_name = "inline" if att.get("inline") else "attachment"
+                fname = att.get("content_id") if att.get("inline") and att.get("content_id") else att.get("filename", "attachment.pdf")
+                files.append((field_name, (fname, raw_data, att.get("content_type", "application/pdf"))))
 
         async with httpx.AsyncClient(timeout=20.0) as client:
             res = await client.post(
@@ -238,11 +271,14 @@ async def send_single_email(
                 raw_data = att.get("content", b"")
                 if isinstance(raw_data, str):
                     raw_data = raw_data.encode("utf-8")
-                pm_att.append({
+                pm_item: Dict[str, Any] = {
                     "Name": att.get("filename", "attachment.pdf"),
                     "Content": base64.b64encode(raw_data).decode("ascii"),
                     "ContentType": att.get("content_type", "application/pdf"),
-                })
+                }
+                if att.get("inline") and att.get("content_id"):
+                    pm_item["ContentID"] = f"cid:{att['content_id']}"
+                pm_att.append(pm_item)
             payload["Attachments"] = pm_att
 
         async with httpx.AsyncClient(timeout=20.0) as client:

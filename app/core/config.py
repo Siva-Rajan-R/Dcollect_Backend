@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     SMTP_PORT: int = 587
     SMTP_USER: Optional[str] = None
     SMTP_PASSWORD: Optional[str] = None
-    SMTP_FROM: str = "noreply@dcollect.app"
+    SMTP_FROM: Optional[str] = None
     SMTP_ENABLED: bool = False  # Set to True once SMTP credentials are configured
 
     # Frontend URL (used in invitation links)

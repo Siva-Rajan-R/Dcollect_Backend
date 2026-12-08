@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import RedirectResponse
 
 from app.db.mongodb import db
+from app.db.scan_analytics import summarize_scans
 from app.api.deps import get_current_active_user, require_service_permission
 from app.schemas.user import UserInDB
 from app.schemas.qrcode import QRCode, QRCodeCreate, QRCodeUpdate
@@ -255,49 +256,24 @@ async def get_qrcode_analytics(
 
     await require_service_permission(qr_code["workspace_id"], current_user.id, "qrcodes", "read")
 
-    qr_id = str(qr_code["_id"])
-    
-    # Fetch scans
-    scans_cursor = db.db.qr_scans.find({"qr_code_id": qr_id}).sort("created_at", -1)
-    scans = await scans_cursor.to_list(length=1000)
-    
-    # Process scan statistics
-    total_scans = len(scans)
-    unique_ips = set()
-    unique_scans = 0
-    
-    countries_map = {}
-    scans_list = []
-    
-    for scan in scans:
-        ip = scan["ip_address"]
-        if ip not in unique_ips:
-            unique_ips.add(ip)
-            unique_scans += 1
-            
-        c_name = scan.get("country", "Unknown")
-        countries_map[c_name] = countries_map.get(c_name, 0) + 1
-        
-        scans_list.append({
-            "ip_address": ip,
-            "country": c_name,
+    scan_filter = {"qr_code_id": str(qr_code["_id"])}
+    summary = await summarize_scans(db.db.qr_scans, scan_filter)
+    scans_cursor = db.db.qr_scans.find(scan_filter).sort("created_at", -1).limit(100)
+    scans = await scans_cursor.to_list(length=100)
+
+    scans_list = [
+        {
+            "ip_address": scan["ip_address"],
+            "country": scan.get("country", "Unknown"),
             "country_code": scan.get("country_code", "UN"),
             "region": scan.get("region", "Unknown"),
             "city": scan.get("city", "Unknown"),
             "user_agent": scan.get("user_agent", "Unknown"),
             "created_at": scan["created_at"].isoformat()
-        })
-        
-    # Top countries list format
-    top_countries = [{"country": k, "count": v} for k, v in countries_map.items()]
-    top_countries.sort(key=lambda x: x["count"], reverse=True)
-    
-    return {
-        "total_scans": total_scans,
-        "unique_scans": unique_scans,
-        "top_countries": top_countries,
-        "scans": scans_list[:100]  # Return last 100 scans for UI logs
-    }
+        }
+        for scan in scans
+    ]
+    return {**summary, "scans": scans_list}
 
 
 @router.get("/workspace/{workspace_id}/stats")

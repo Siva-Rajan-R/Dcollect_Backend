@@ -4,10 +4,14 @@ import logging
 from datetime import datetime
 from typing import Any, List
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
+from bson import ObjectId
 
 from app.db.mongodb import db
+from app.db.scan_analytics import summarize_scans
 from app.api.deps import get_current_active_user, require_service_permission
+from app.core.minio import get_minio_client
+from app.api.v1.storage import BUCKET_NAME
 from app.schemas.user import UserInDB
 from app.schemas.card import BusinessCard, BusinessCardCreate, BusinessCardUpdate
 from app.api.v1.qrcodes import get_ip_location
@@ -70,6 +74,7 @@ async def get_workspace_card_stats(
 
     for c in cards:
         c["id"] = str(c["_id"])
+        c["_id"] = str(c["_id"])
         c["target_url"] = f"/public/card/{c['id']}"
         scans_count = await db.db.card_scans.count_documents({"card_id": c["id"]})
         c["scans_count"] = scans_count
@@ -111,7 +116,8 @@ async def get_card_details(
     id: str,
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
-    from bson import ObjectId
+    if not ObjectId.is_valid(id):
+        raise HTTPException(status_code=400, detail="Invalid card ID format")
     card = await db.db.business_cards.find_one({"_id": ObjectId(id)})
     if not card:
         raise HTTPException(status_code=404, detail="Business card not found")
@@ -120,6 +126,42 @@ async def get_card_details(
 
     card["_id"] = str(card["_id"])
     return BusinessCard(**card)
+
+@router.get("/{id}/media/{attachment_id}")
+async def get_card_media(id: str, attachment_id: str) -> Any:
+    """Stream public card artwork (front/back/avatar/logo) directly from MinIO."""
+    if not ObjectId.is_valid(id) or not ObjectId.is_valid(attachment_id):
+        raise HTTPException(status_code=400, detail="Invalid ID format")
+
+    attachment_doc = await db.db.attachments.find_one({
+        "_id": ObjectId(attachment_id),
+        "record_id": id,
+    })
+    if not attachment_doc:
+        raise HTTPException(status_code=404, detail="Card artwork not found")
+
+    if attachment_doc.get("access_level") != "public":
+        raise HTTPException(status_code=403, detail="Card artwork is not public")
+
+    minio_client = get_minio_client()
+    mime_type = attachment_doc.get("mime_type") or "image/png"
+    filename = attachment_doc.get("file_name") or "card-artwork.png"
+    try:
+        minio_response = minio_client.get_object(
+            bucket_name=BUCKET_NAME,
+            object_name=attachment_doc["minio_path"],
+        )
+        return StreamingResponse(
+            minio_response.stream(32 * 1024),
+            media_type=mime_type,
+            headers={
+                "Content-Disposition": f'inline; filename="{filename}"',
+                "Cache-Control": "public, max-age=86400",
+            },
+        )
+    except Exception as e:
+        logger.error(f"Failed to stream card media {attachment_id}: {e}")
+        raise HTTPException(status_code=404, detail="Artwork object missing from storage")
 
 @router.get("/public/{id}")
 async def get_public_card(id: str) -> Any:
@@ -158,7 +200,8 @@ async def update_business_card(
     card_in: BusinessCardUpdate,
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
-    from bson import ObjectId
+    if not ObjectId.is_valid(id):
+        raise HTTPException(status_code=400, detail="Invalid card ID format")
     card = await db.db.business_cards.find_one({"_id": ObjectId(id)})
     if not card:
         raise HTTPException(status_code=404, detail="Business card not found")
@@ -166,14 +209,21 @@ async def update_business_card(
     # Verify workspace membership
     await require_service_permission(card["workspace_id"], current_user.id, "cards", "write")
 
-    update_data = {k: v for k, v in card_in.dict(exclude_unset=True).items()}
-    if "social_links" in update_data and update_data["social_links"]:
-        update_data["social_links"] = card_in.social_links.dict()
-    if "custom_fields" in update_data and update_data["custom_fields"] is not None:
-        update_data["custom_fields"] = [f.dict() for f in card_in.custom_fields]
+    update_data = dict(card_in.dict(exclude_unset=True))
+    if "social_links" in update_data:
+        update_data["social_links"] = (
+            card_in.social_links.dict() if card_in.social_links is not None else None
+        )
+    if "custom_fields" in update_data:
+        update_data["custom_fields"] = (
+            [f.dict() for f in card_in.custom_fields]
+            if card_in.custom_fields is not None
+            else []
+        )
 
-    await db.db.business_cards.update_one({"_id": ObjectId(id)}, {"$set": update_data})
-    
+    if update_data:
+        await db.db.business_cards.update_one({"_id": ObjectId(id)}, {"$set": update_data})
+
     updated = await db.db.business_cards.find_one({"_id": ObjectId(id)})
     updated["_id"] = str(updated["_id"])
     return BusinessCard(**updated)
@@ -183,7 +233,8 @@ async def delete_business_card(
     id: str,
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
-    from bson import ObjectId
+    if not ObjectId.is_valid(id):
+        raise HTTPException(status_code=400, detail="Invalid card ID format")
     card = await db.db.business_cards.find_one({"_id": ObjectId(id)})
     if not card:
         raise HTTPException(status_code=404, detail="Business card not found")
@@ -199,35 +250,23 @@ async def get_card_analytics(
     id: str,
     current_user: UserInDB = Depends(get_current_active_user)
 ) -> Any:
-    from bson import ObjectId
+    if not ObjectId.is_valid(id):
+        raise HTTPException(status_code=400, detail="Invalid card ID format")
     card = await db.db.business_cards.find_one({"_id": ObjectId(id)})
     if not card:
         raise HTTPException(status_code=404, detail="Business card not found")
 
     await require_service_permission(card["workspace_id"], current_user.id, "cards", "read")
 
-    cursor = db.db.card_scans.find({"card_id": id}).sort("created_at", -1)
+    scan_filter = {"card_id": str(card["_id"])}
+    summary = await summarize_scans(db.db.card_scans, scan_filter)
+    cursor = db.db.card_scans.find(scan_filter).sort("created_at", -1).limit(100)
     scans = await cursor.to_list(length=100)
-
-    total_scans = len(scans)
-    unique_ips = set()
-    top_countries_map = {}
 
     for s in scans:
         s["_id"] = str(s["_id"])
-        unique_ips.add(s.get("ip_address"))
-        country = s.get("country", "Unknown")
-        top_countries_map[country] = top_countries_map.get(country, 0) + 1
 
-    top_countries = [{"country": k, "count": v} for k, v in top_countries_map.items()]
-    top_countries = sorted(top_countries, key=lambda x: x["count"], reverse=True)[:5]
-
-    return {
-        "total_scans": total_scans,
-        "unique_scans": len(unique_ips),
-        "top_countries": top_countries,
-        "scans": scans
-    }
+    return {**summary, "scans": scans}
 
 @router.get("/vcard/{id}")
 async def get_vcard_file(id: str) -> Any:
