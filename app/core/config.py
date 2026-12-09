@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     SMTP_FROM: Optional[str] = None
     SMTP_ENABLED: bool = False  # Set to True once SMTP credentials are configured
 
+    CONTACT_ENQUIRY_EMAIL: str = "debuggerstechs@gmail.com"
+
     # Frontend URL (used in invitation links)
     FRONTEND_URL: str = "http://localhost:5173"
 
@@ -53,6 +55,8 @@ class Settings(BaseSettings):
     DAUTH_CLIENT_ID: str = "DAuth-FwDdJUzRGL0fGnjUKLWzLeAIlSpicaJEjRwrxZ24BOM"
     DAUTH_CLIENT_SECRET: str = "DAuth-Secret-yuMXVx8kW36DaPkKPF29S6hdeOnbEDeJuPkD_rdFkLPOhggHdsmXxmqf9O3xNklvjUCHdDOW6wkN8tUaKbnKLg"
     DAUTH_REDIRECT_URI: str = "http://localhost:5173/auth/callback"
+    DAUTH_CONTACT_CLIENT_SECRET: str = ""
+    DAUTH_CONTACT_TEMPLATE_NAME: str = "dproducts_contact_template"
 
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=True)
 

@@ -33,9 +33,11 @@ app.add_middleware(
 )
 
 from app.api.v1.api import api_router
+from app.api.v1.contact import router as contact_router
 from app.api.v1.notifications import websocket_workspace_endpoint
 
 app.include_router(api_router, prefix=settings.API_V1_STR)
+app.include_router(contact_router, prefix="/contact", tags=["contact"])
 
 # Register WebSocket endpoints directly on app to guarantee root dispatch
 app.add_api_websocket_route("/api/v1/notifications/ws/workspace/{workspace_id}", websocket_workspace_endpoint)

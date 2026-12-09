@@ -1,4 +1,5 @@
 from fastapi import APIRouter
+from app.api.v1 import contact
 from app.api.v1 import auth, workspaces, forms, records, storage, qrcodes, cards, documents, tasks, invitations, notifications, invoices, emails
 
 api_router = APIRouter()
@@ -15,3 +16,4 @@ api_router.include_router(invitations.router, prefix="/invitations", tags=["invi
 api_router.include_router(notifications.router, prefix="/notifications", tags=["notifications"])
 api_router.include_router(invoices.router, prefix="/invoices", tags=["invoices"])
 api_router.include_router(emails.router, prefix="/emails", tags=["emails"])
+api_router.include_router(contact.router, prefix="/contact", tags=["contact"])
