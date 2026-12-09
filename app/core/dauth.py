@@ -19,10 +19,18 @@ async def get_dauth_auth_url(flow_type: str = "signin") -> str:
     and retrieves the branded hosted login/signup portal URL.
     """
     url = f"{settings.DAUTH_API_URL.rstrip('/')}/auth"
-    payload = {
-        "apikey": settings.DAUTH_CLIENT_ID,
-        "flow_type": flow_type
-    }
+    secret = settings.resolved_dauth_secret
+    if secret.startswith("dauth_sk_"):
+        payload = {
+            "auth_template_id": settings.DAUTH_CLIENT_ID,
+            "client_secret": secret,
+            "flow_type": flow_type,
+        }
+    else:
+        payload = {
+            "apikey": settings.DAUTH_CLIENT_ID,
+            "flow_type": flow_type,
+        }
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DCollect/1.0"
@@ -57,11 +65,19 @@ async def exchange_token_id_for_user(token_id: str) -> Dict[str, Any]:
     along with client_secret to retrieve the authenticated user profile & JWT.
     """
     url = f"{settings.DAUTH_API_URL.rstrip('/')}/auth/authenticated-user"
-    payload = {
-        "token_id": token_id,
-        "client_id": settings.DAUTH_CLIENT_ID,
-        "client_secret": settings.DAUTH_CLIENT_SECRET
-    }
+    secret = settings.resolved_dauth_secret
+    if secret.startswith("dauth_sk_"):
+        payload = {
+            "token_id": token_id,
+            "auth_template_id": settings.DAUTH_CLIENT_ID,
+            "client_secret": secret,
+        }
+    else:
+        payload = {
+            "token_id": token_id,
+            "client_id": settings.DAUTH_CLIENT_ID,
+            "client_secret": secret,
+        }
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DCollect/1.0"

@@ -38,9 +38,7 @@ class ContactEnquiry(BaseModel):
 
 @router.post("/enquiry")
 async def submit_contact_enquiry(enquiry: ContactEnquiry, request: Request):
-    client_secret = (settings.DAUTH_CLIENT_SECRET or "").strip()
-    fallback_secret = (settings.DAUTH_CONTACT_CLIENT_SECRET or "").strip()
-    dauth_secret = client_secret if client_secret.startswith("dauth_sk_") else (fallback_secret or client_secret)
+    dauth_secret = settings.resolved_dauth_secret
     has_smtp = bool(settings.SMTP_ENABLED and settings.SMTP_USER and settings.SMTP_PASSWORD)
     use_dauth_email = bool(dauth_secret) and (dauth_secret.startswith("dauth_sk_") or not has_smtp)
     if not ((use_dauth_email or has_smtp) and redis_client.redis):

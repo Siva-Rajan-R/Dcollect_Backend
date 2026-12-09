@@ -54,9 +54,18 @@ class Settings(BaseSettings):
     DAUTH_PORTAL_URL: str = "https://dauth.debuggerstechnologies.com"
     DAUTH_CLIENT_ID: str = "DAuth-FwDdJUzRGL0fGnjUKLWzLeAIlSpicaJEjRwrxZ24BOM"
     DAUTH_CLIENT_SECRET: str = "DAuth-Secret-yuMXVx8kW36DaPkKPF29S6hdeOnbEDeJuPkD_rdFkLPOhggHdsmXxmqf9O3xNklvjUCHdDOW6wkN8tUaKbnKLg"
+    DAUTH_SECRET_KEY: str = ""
     DAUTH_REDIRECT_URI: str = "http://localhost:5173/auth/callback"
     DAUTH_CONTACT_CLIENT_SECRET: str = ""
     DAUTH_CONTACT_TEMPLATE_NAME: str = "dproducts_contact_template"
+
+    @property
+    def resolved_dauth_secret(self) -> str:
+        for candidate in (self.DAUTH_SECRET_KEY, self.DAUTH_CLIENT_SECRET, self.DAUTH_CONTACT_CLIENT_SECRET):
+            value = (candidate or "").strip()
+            if value.startswith("dauth_sk_"):
+                return value
+        return (self.DAUTH_SECRET_KEY or self.DAUTH_CLIENT_SECRET or self.DAUTH_CONTACT_CLIENT_SECRET or "").strip()
 
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=True)
 
