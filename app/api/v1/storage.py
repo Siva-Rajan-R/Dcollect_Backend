@@ -3,6 +3,7 @@ import io
 import re
 import zipfile
 from typing import Any, List, Optional
+from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Header, Request, Query
 from fastapi.responses import RedirectResponse, StreamingResponse, HTMLResponse
 from app.api.deps import get_current_active_user, require_service_permission
@@ -20,6 +21,43 @@ import datetime
 router = APIRouter()
 
 BUCKET_NAME = "dcollect-attachments"
+
+
+async def _has_owner_only_folder(folder: Optional[dict]) -> bool:
+    visited = set()
+    while folder:
+        if folder.get("access_level") == "owner":
+            return True
+        parent_id = folder.get("parent_folder_id")
+        if not parent_id:
+            return False
+        if not ObjectId.is_valid(parent_id) or parent_id in visited:
+            return True
+        visited.add(parent_id)
+        folder = await db.db.folders.find_one({"_id": ObjectId(parent_id), "workspace_id": folder["workspace_id"]})
+    return False
+
+
+async def _effective_attachment_access(attachment: dict, folder: Optional[dict]) -> str:
+    level = attachment.get("access_level", "public")
+    folder_level = folder.get("access_level", "members") if folder else None
+    if level == "owner" or folder_level == "owner":
+        return "owner"
+    if level != "public":
+        return "members"
+
+    # Workspace asset uploads default to members, so an existing public value was
+    # chosen in Assets. Public form uploads used the same value by default.
+    uploader = attachment.get("uploaded_by")
+    is_workspace_asset = attachment.get("field_id") == "assets" and uploader and uploader != "anonymous"
+    explicitly_public = attachment.get("public_link_enabled") is True or is_workspace_asset
+    if folder_level == "members":
+        if not explicitly_public:
+            return "members"
+        if await _has_owner_only_folder(folder):
+            return "owner"
+    return "public"
+
 
 def _delete_minio_object(minio_path: Optional[str]) -> None:
     """Remove an object from MinIO if a path is present."""
@@ -192,10 +230,10 @@ async def update_folder(
     await db.db.folders.update_one({"_id": ObjectId(id)}, {"$set": update_data})
     
     # Cascade access levels to children files if folder access level changes
-    if "access_level" in update_data:
+    if "access_level" in update_data and update_data["access_level"] != folder.get("access_level", "members"):
         await db.db.attachments.update_many(
             {"folder_id": id},
-            {"$set": {"access_level": update_data["access_level"]}}
+            {"$set": {"access_level": update_data["access_level"]}, "$unset": {"public_link_enabled": ""}}
         )
 
     updated = await db.db.folders.find_one({"_id": ObjectId(id)})
@@ -404,11 +442,12 @@ async def update_attachment_permissions(
     if not att:
         raise HTTPException(status_code=404, detail="Attachment not found")
 
+    folder = None
     if att.get("folder_id"):
         try:
-            f_doc = await db.db.folders.find_one({"_id": ObjectId(att["folder_id"])})
-            if f_doc and f_doc.get("workspace_id"):
-                await require_service_permission(f_doc["workspace_id"], current_user.id, "assets", "write")
+            folder = await db.db.folders.find_one({"_id": ObjectId(att["folder_id"])})
+            if folder and folder.get("workspace_id"):
+                await require_service_permission(folder["workspace_id"], current_user.id, "assets", "write")
         except HTTPException:
             raise
         except Exception:
@@ -420,7 +459,14 @@ async def update_attachment_permissions(
 
     update_fields = {}
     if "access_level" in payload:
-        update_fields["access_level"] = payload["access_level"]
+        access_level = payload["access_level"]
+        if access_level not in ("public", "members", "owner"):
+            raise HTTPException(status_code=422, detail="Invalid asset access level")
+        if access_level == "public" and await _has_owner_only_folder(folder):
+            raise HTTPException(status_code=409, detail="This file is in an owner-only folder. Change the folder's access or move the file before making it public.")
+        update_fields["access_level"] = access_level
+        if folder and folder.get("workspace_id"):
+            update_fields["public_link_enabled"] = access_level == "public"
     if "folder_id" in payload:
         f_id = payload["folder_id"]
         update_fields["folder_id"] = f_id if f_id and f_id != "null" else None
@@ -484,13 +530,7 @@ async def download_file(
         except Exception:
             folder = None
 
-    effective_access = attachment_doc.get("access_level", "public")
-    if folder:
-        folder_access = folder.get("access_level", "members")
-        if folder_access == "owner":
-            effective_access = "owner"
-        elif folder_access == "members" and effective_access == "public":
-            effective_access = "members"
+    effective_access = await _effective_attachment_access(attachment_doc, folder)
 
     if effective_access == "owner":
         is_owner = (str(attachment_doc.get("uploaded_by")) == str(current_user.id))
@@ -537,14 +577,7 @@ async def download_file_public(
         except Exception:
             folder = None
 
-    # Compute effective access: if parent folder is private/restricted, file inherits that protection
-    effective_access = attachment_doc.get("access_level", "public")
-    if folder:
-        folder_access = folder.get("access_level", "members")
-        if folder_access == "owner":
-            effective_access = "owner"
-        elif folder_access == "members" and effective_access == "public":
-            effective_access = "members"
+    effective_access = await _effective_attachment_access(attachment_doc, folder)
 
     accept_header = request.headers.get("accept", "")
     is_html_request = "text/html" in accept_header
@@ -690,8 +723,8 @@ async def download_file_public(
             minio_response.stream(32 * 1024),
             media_type=mime_type,
             headers={
-                "Content-Disposition": f'inline; filename="{filename}"',
-                "Cache-Control": "public, max-age=3600"
+                "Content-Disposition": f"inline; filename*=UTF-8''{quote(filename, safe='')}",
+                "Cache-Control": "no-store",
             }
         )
     except Exception:
