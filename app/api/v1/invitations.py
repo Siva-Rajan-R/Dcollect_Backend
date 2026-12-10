@@ -129,7 +129,6 @@ async def create_invitation(
         inviter_name=inviter_name,
         workspace_name=workspace_name,
         accept_url=accept_url,
-        service_permissions=service_perms,
     )
 
     # Update email_sent flag
@@ -297,7 +296,6 @@ async def resend_invitation(
         inviter_name=inviter_name,
         workspace_name=workspace_name,
         accept_url=accept_url,
-        service_permissions=inv.get("service_permissions", {}),
     )
 
     await db.db.invitations.update_one(

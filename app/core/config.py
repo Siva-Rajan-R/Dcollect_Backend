@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     DAUTH_REDIRECT_URI: str = "http://localhost:5173/auth/callback"
     DAUTH_CONTACT_CLIENT_SECRET: str = ""
     DAUTH_CONTACT_TEMPLATE_NAME: str = "dproducts_contact_template"
+    DAUTH_INVITATION_TEMPLATE_NAME: str = "dcollect_memeber_req_template"
 
     @property
     def resolved_dauth_secret(self) -> str:
